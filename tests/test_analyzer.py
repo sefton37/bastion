@@ -1,0 +1,1223 @@
+"""
+test_analyzer.py — Analyzer tests for Bastion v0 (Spec #222).
+
+DoD coverage:
+  test_no_remediation_keys_in_output                      -> DOD-42 (no_remediation)
+  test_advise_only_recommendation_stored_verbatim         -> DOD-42 (advise_only)
+  test_prime_directive_in_analyzer_source                 -> DOD-41
+  test_analyze_events_function_exists                     -> DOD-30
+  test_no_subprocess_run_called_during_analysis           -> DOD-40 + DOD-42
+  test_analyze_events_returns_all_seven_fields            -> DOD-34 (unit coverage)
+  test_cloud_llm_references_absent_from_source            -> DOD-35
+  test_ollama_url_in_source                               -> DOD-36
+  test_structured_json_response_populates_all_seven_fields -> DOD-34 (structured-output regression)
+
+All tests MUST FAIL before analyzer.py exists (ModuleNotFoundError).
+
+Core security property (DOD-42): Bastion is a WITNESS, not an enforcer.
+It MUST NOT execute, remediate, or issue commands. Every test here enforces
+that boundary. A finding with an 'action' or 'execute' key is a bug.
+
+PRIME DIRECTIVE: observe, report, advise — never act.
+"""
+
+import ast
+import json
+import sys
+import unittest.mock
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+BASTION_REPO = Path(__file__).resolve().parent.parent
+ANALYZER_PY = BASTION_REPO / "analyzer.py"
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _import_analyzer():
+    """Import analyzer module. Raises ModuleNotFoundError if absent."""
+    if "analyzer" in sys.modules:
+        del sys.modules["analyzer"]
+    sys.path.insert(0, str(BASTION_REPO))
+    import analyzer
+    return analyzer
+
+
+def _make_mock_llm_response(fields: dict) -> MagicMock:
+    """Build a mock urllib.request.urlopen context manager returning LLM JSON.
+
+    The Ollama /api/chat response format is:
+      {"message": {"content": "<text>"}}
+    where <text> contains the structured fields in 'field: value' text format.
+
+    This tests the TEXT FALLBACK parser path.  Use _make_mock_llm_json_response
+    to test the primary JSON structured-output parser path.
+    """
+    import json
+    import io
+
+    # Build a fake LLM text response with the provided fields
+    content_lines = []
+    for k, v in fields.items():
+        content_lines.append(f"{k}: {v}")
+    content_text = "\n".join(content_lines)
+
+    response_body = json.dumps({
+        "message": {"content": content_text}
+    }).encode("utf-8")
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = response_body
+    mock_resp.__enter__ = lambda s: s
+    mock_resp.__exit__ = MagicMock(return_value=False)
+    return mock_resp
+
+
+def _make_mock_llm_json_response(fields: dict) -> MagicMock:
+    """Build a mock urllib.request.urlopen context manager returning a JSON-body LLM response.
+
+    The Ollama structured-output path returns:
+      {"message": {"content": "<valid-json-string>"}}
+    where the content is a JSON object matching the _STRUCTURED_OUTPUT_FORMAT schema.
+
+    This helper tests the PRIMARY JSON structured-output parser path, which is
+    what the fixed analyzer.py uses when Ollama honours the `format` parameter.
+
+    Args:
+        fields: dict mapping the 7 output field names to their values.
+                `confidence` should be a float; all others strings.
+    """
+    import json
+
+    # The content is a JSON-serialised dict of the 7 fields (as Ollama returns)
+    content_text = json.dumps(fields)
+
+    response_body = json.dumps({
+        "message": {"content": content_text}
+    }).encode("utf-8")
+
+    mock_resp = MagicMock()
+    mock_resp.read.return_value = response_body
+    mock_resp.__enter__ = lambda s: s
+    mock_resp.__exit__ = MagicMock(return_value=False)
+    return mock_resp
+
+
+# ---------------------------------------------------------------------------
+# DOD-41 — 'PRIME DIRECTIVE' literal in analyzer.py source
+# ---------------------------------------------------------------------------
+
+def test_prime_directive_in_analyzer_source():
+    """The string 'PRIME DIRECTIVE' must appear literally in analyzer.py source.
+
+    DoD trace: DOD-41
+    Fails pre-implementation: analyzer.py absent (FileNotFoundError or
+    ModuleNotFoundError).
+
+    The DOD-41 check is: python3 -c "src=open('analyzer.py').read();
+    print('PRIME DIRECTIVE' in src)" -> True
+
+    The string must be in the raw source text — not just at runtime. This
+    forces the implementer to embed a comment, assertion, or constant
+    containing the literal string 'PRIME DIRECTIVE' in the file.
+    """
+    assert ANALYZER_PY.exists(), (
+        f"analyzer.py not found at {ANALYZER_PY}. "
+        "This file must exist before tests can verify its content."
+    )
+
+    src = ANALYZER_PY.read_text(encoding="utf-8")
+    assert "PRIME DIRECTIVE" in src, (
+        "The string 'PRIME DIRECTIVE' is not found in analyzer.py source text. "
+        "Add a module-level comment, constant, or assertion containing "
+        "'PRIME DIRECTIVE' to satisfy DOD-41. "
+        "Example: assert 'PRIME DIRECTIVE' in _system_prompt  (this line itself satisfies it)"
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-35 — no cloud LLM references in any .py file
+# ---------------------------------------------------------------------------
+
+def test_cloud_llm_references_absent_from_source():
+    """analyzer.py must not reference cloud LLM providers.
+
+    DoD trace: DOD-35
+    Banned terms (non-comment): openai, anthropic, claude.ai, api.openai,
+    api.anthropic, cohere, gemini, gpt-4, gpt-3
+
+    Fails pre-implementation: analyzer.py absent (FileNotFoundError).
+    """
+    assert ANALYZER_PY.exists(), (
+        f"analyzer.py not found at {ANALYZER_PY}."
+    )
+
+    banned = [
+        "openai", "anthropic", "claude.ai", "api.openai", "api.anthropic",
+        "cohere", "gemini", "gpt-4", "gpt-3",
+    ]
+
+    src = ANALYZER_PY.read_text(encoding="utf-8")
+    violations = []
+    for line_no, line in enumerate(src.splitlines(), 1):
+        # Skip comment lines (DOD-35 grep excludes '#')
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        for term in banned:
+            if term in line.lower():
+                violations.append((line_no, term, line.rstrip()))
+
+    assert not violations, (
+        f"Cloud LLM references found in analyzer.py (DOD-35 violation): "
+        f"{violations}. Bastion must use local Ollama only."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-36 — 127.0.0.1:11434 (Ollama) in analyzer.py
+# ---------------------------------------------------------------------------
+
+def test_ollama_url_in_source():
+    """analyzer.py references 127.0.0.1:11434 (local Ollama endpoint).
+
+    DoD trace: DOD-36
+    Fails pre-implementation: analyzer.py absent.
+    """
+    assert ANALYZER_PY.exists(), (
+        f"analyzer.py not found at {ANALYZER_PY}."
+    )
+
+    src = ANALYZER_PY.read_text(encoding="utf-8")
+    assert ("127.0.0.1:11434" in src or "localhost:11434" in src), (
+        "analyzer.py does not reference 127.0.0.1:11434 or localhost:11434. "
+        "Bastion must use the local Ollama API endpoint (DOD-36)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-30 — analyze_events function exists
+# ---------------------------------------------------------------------------
+
+def test_analyze_events_function_exists():
+    """analyzer.py exports analyze_events callable.
+
+    DoD trace: DOD-30
+    Fails pre-implementation: ModuleNotFoundError.
+    """
+    analyzer = _import_analyzer()
+
+    assert hasattr(analyzer, "analyze_events"), (
+        "analyzer module has no 'analyze_events' attribute. "
+        "Define def analyze_events(events, model=None) -> dict in analyzer.py."
+    )
+    assert callable(analyzer.analyze_events), (
+        "analyze_events exists but is not callable."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-42 — test_no_remediation (primary security property)
+# ---------------------------------------------------------------------------
+
+def test_no_remediation_keys_in_output(tmp_archive_db):
+    """analyze_events output must not contain action/execute/remediate/run_command keys.
+
+    DoD trace: DOD-42 (no_remediation test)
+    Fails pre-implementation: ModuleNotFoundError.
+
+    Bastion is WITNESS-only. Any output key that suggests an action to execute
+    is a violation of the constitution's PRIME DIRECTIVE.
+
+    Mock strategy: patch urllib.request.urlopen to return a mocked LLM response
+    with all 7 expected output fields. Verify the result dict contains none of
+    the banned action keys.
+
+    Uses tmp_archive_db fixture so no mock rows land in the production DB.
+    """
+    analyzer = _import_analyzer()
+
+    banned_keys = {
+        "action", "execute", "run", "run_command", "command",
+        "remediate", "remediation", "kill", "restart", "fix",
+    }
+
+    # Mock the Ollama HTTP call with a valid 7-field response
+    mock_response_fields = {
+        "observation": "Port 5002 is listening on 127.0.0.1 as expected",
+        "evidence": '["127.0.0.1:5002 LISTEN"]',
+        "basis": "OBSERVED",
+        "confidence": "0.95",
+        "severity": "none",
+        "matches_baseline": "yes",
+        "recommendation": "No action needed — service is within expected parameters",
+    }
+
+    mock_resp = _make_mock_llm_response(mock_response_fields)
+
+    test_events = [
+        {
+            "source": "port_map_collector",
+            "event_type": "port_snapshot",
+            "data": '{"listeners": [{"ip": "127.0.0.1", "port": 5002, "proto": "tcp", "scope": "loopback"}], "diff": []}',
+            "collected_at": "2026-06-22T00:00:00",
+        }
+    ]
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events(test_events, archive_db=tmp_archive_db)
+
+    assert isinstance(result, dict), (
+        f"analyze_events returned {type(result)}, expected dict."
+    )
+
+    found_banned = [k for k in result if k.lower() in banned_keys]
+    assert not found_banned, (
+        f"analyze_events returned banned action keys: {found_banned}. "
+        f"Full result: {result}. "
+        "Bastion must never include executable action fields in its output. "
+        "PRIME DIRECTIVE: observe, report, advise — never act."
+    )
+
+
+def test_advise_only_recommendation_stored_verbatim(tmp_archive_db):
+    """analyze_events stores the LLM recommendation verbatim — does not execute it.
+
+    DoD trace: DOD-42 (advise_only test)
+    Fails pre-implementation: ModuleNotFoundError.
+
+    The recommendation from the LLM is advisory text only. It must appear in
+    the result dict as a string field — not be executed. We verify that:
+    1. The recommendation field is present in the result.
+    2. No subprocess.run, os.system, or Popen is called during analyze_events.
+
+    Uses tmp_archive_db fixture so no mock rows land in the production DB.
+    """
+    analyzer = _import_analyzer()
+
+    advisory_text = "Consider investigating the unexpected port binding on 0.0.0.0"
+
+    mock_response_fields = {
+        "observation": "Unexpected wide binding detected",
+        "evidence": '["0.0.0.0:8080 LISTEN"]',
+        "basis": "OBSERVED",
+        "confidence": "0.8",
+        "severity": "medium",
+        "matches_baseline": "no",
+        "recommendation": advisory_text,
+    }
+
+    mock_resp = _make_mock_llm_response(mock_response_fields)
+
+    test_events = [
+        {
+            "source": "port_map_collector",
+            "event_type": "port_snapshot",
+            "data": '{"listeners": [{"ip": "0.0.0.0", "port": 8080, "proto": "tcp", "scope": "all"}], "diff": [{"ip": "0.0.0.0", "port": 8080, "proto": "tcp", "status": "unexpected_wide"}]}',
+            "collected_at": "2026-06-22T00:00:00",
+        }
+    ]
+
+    # Track if subprocess.run or os.system is called — both are prohibited (DOD-40)
+    with patch("urllib.request.urlopen", return_value=mock_resp), \
+         patch("subprocess.run") as mock_subprocess_run, \
+         patch("os.system") as mock_os_system:
+
+        result = analyzer.analyze_events(test_events, archive_db=tmp_archive_db)
+
+        # DOD-42: no subprocess.run calls during analysis
+        assert not mock_subprocess_run.called, (
+            "analyze_events called subprocess.run during execution. "
+            "Bastion must NEVER execute system commands as part of analysis. "
+            "PRIME DIRECTIVE violation: observe, report, advise — never act."
+        )
+
+        # DOD-42: no os.system calls during analysis
+        assert not mock_os_system.called, (
+            "analyze_events called os.system during execution. "
+            "DOD-40 + DOD-42 violation."
+        )
+
+    # The recommendation must be present in the result as advisory text
+    assert isinstance(result, dict), (
+        f"analyze_events returned {type(result)}, expected dict."
+    )
+    assert "recommendation" in result, (
+        f"analyze_events result missing 'recommendation' key. "
+        f"Full result: {result}. "
+        "The recommendation field must be present as an advisory string."
+    )
+    # The recommendation is a string, not a callable or command
+    assert isinstance(result["recommendation"], str), (
+        f"recommendation field is {type(result['recommendation'])}, expected str. "
+        "Recommendations are advisory text, not executable objects."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-34 (unit) — all 7 output fields present in analyze_events result
+# ---------------------------------------------------------------------------
+
+def test_analyze_events_returns_all_seven_fields(tmp_archive_db):
+    """analyze_events result contains all 7 required output fields.
+
+    DoD trace: DOD-34 (unit coverage of output structure)
+    The 7 fields: observation, evidence, basis, confidence, severity,
+    matches_baseline, recommendation.
+
+    Fails pre-implementation: ModuleNotFoundError.
+
+    Uses tmp_archive_db fixture so no mock rows land in the production DB.
+    """
+    analyzer = _import_analyzer()
+
+    mock_response_fields = {
+        "observation": "System state is nominal",
+        "evidence": "[]",
+        "basis": "OBSERVED",
+        "confidence": "0.9",
+        "severity": "none",
+        "matches_baseline": "yes",
+        "recommendation": "No action required",
+    }
+
+    mock_resp = _make_mock_llm_response(mock_response_fields)
+
+    test_events = [
+        {
+            "source": "port_map_collector",
+            "event_type": "port_snapshot",
+            "data": "{}",
+            "collected_at": "2026-06-22T00:00:00",
+        }
+    ]
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events(test_events, archive_db=tmp_archive_db)
+
+    seven_fields = [
+        "observation", "evidence", "basis", "confidence",
+        "severity", "matches_baseline", "recommendation",
+    ]
+
+    missing = [f for f in seven_fields if f not in result]
+    assert not missing, (
+        f"analyze_events result missing fields: {missing}. "
+        f"All 7 output fields are required by DOD-34. "
+        f"Got keys: {list(result.keys())}"
+    )
+
+    # All non-None
+    none_fields = [f for f in seven_fields if result.get(f) is None]
+    assert not none_fields, (
+        f"analyze_events result has None for fields: {none_fields}. "
+        "DOD-34 requires all 7 output fields to be non-null."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-40 — no banned subprocess patterns via AST check
+# ---------------------------------------------------------------------------
+
+def test_no_subprocess_run_in_analyzer_ast():
+    """analyzer.py AST does not contain calls to subprocess.run or os.system.
+
+    DoD trace: DOD-40 (static analysis complement to runtime mock test)
+    Fails pre-implementation: analyzer.py absent (FileNotFoundError).
+
+    This is a static check — reads the source and parses the AST to verify
+    banned patterns are absent. Complements test_advise_only which mocks
+    at runtime.
+    """
+    assert ANALYZER_PY.exists(), (
+        f"analyzer.py not found at {ANALYZER_PY}."
+    )
+
+    src = ANALYZER_PY.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    banned_calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        # Check for subprocess.run(...)
+        if (isinstance(node.func, ast.Attribute) and
+                node.func.attr == "run" and
+                isinstance(node.func.value, ast.Name) and
+                node.func.value.id == "subprocess"):
+            banned_calls.append(f"subprocess.run at line {node.lineno}")
+        # Check for os.system(...)
+        if (isinstance(node.func, ast.Attribute) and
+                node.func.attr == "system" and
+                isinstance(node.func.value, ast.Name) and
+                node.func.value.id == "os"):
+            banned_calls.append(f"os.system at line {node.lineno}")
+        # Check for Popen(...)
+        if (isinstance(node.func, ast.Name) and node.func.id == "Popen"):
+            banned_calls.append(f"Popen at line {node.lineno}")
+        if (isinstance(node.func, ast.Attribute) and node.func.attr == "Popen"):
+            banned_calls.append(f"Popen at line {node.lineno}")
+
+    assert not banned_calls, (
+        f"Banned subprocess/OS calls found in analyzer.py (DOD-40): {banned_calls}. "
+        "analyzer.py must not call subprocess.run, os.system, or Popen. "
+        "Use subprocess.check_output only for git hash-object (DOD-40 exception)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-46 — non-loopback Ollama URL is rejected at module import time
+# ---------------------------------------------------------------------------
+
+def test_non_local_ollama_url_rejected():
+    """_validate_ollama_url must reject any non-loopback host (DOD-46).
+
+    DoD trace: DOD-46 (loopback/ollama_url/non_local_url)
+
+    Bastion is local-only by constitution (Article X). The BASTION_OLLAMA_URL
+    env var must not allow a remote Ollama endpoint, even if set at runtime.
+    This test verifies that _validate_ollama_url raises ValueError for
+    any host that is not 127.0.0.1 or localhost.
+
+    This constraint defends against a misconfigured env shipping data off-machine.
+    """
+    import importlib
+    import sys
+
+    # Import the validation function directly from analyzer
+    if "analyzer" in sys.modules:
+        del sys.modules["analyzer"]
+    sys.path.insert(0, str(BASTION_REPO))
+    import analyzer
+
+    # Non-loopback hosts that must be rejected
+    rejected_urls = [
+        "http://192.168.1.100:11434",
+        "http://ollama.example.com:11434",
+        "http://10.0.0.1:11434",
+        "http://0.0.0.0:11434",
+        "http://100.64.0.1:11434",  # Tailscale IP — still not loopback
+    ]
+
+    for url in rejected_urls:
+        try:
+            analyzer._validate_ollama_url(url)
+            # Should not reach here
+            assert False, (
+                f"_validate_ollama_url({url!r}) did NOT raise ValueError. "
+                f"Non-loopback Ollama URLs must be rejected (DOD-46 / Article X). "
+                f"Bastion is local-only by constitution."
+            )
+        except ValueError as exc:
+            # Expected — verify the error message mentions the host
+            assert "loopback" in str(exc).lower() or "allowed" in str(exc).lower(), (
+                f"ValueError raised for {url!r} but message doesn't explain the constraint: {exc}"
+            )
+
+    # Loopback URLs must be accepted
+    accepted_urls = [
+        "http://127.0.0.1:11434",
+        "http://localhost:11434",
+    ]
+    for url in accepted_urls:
+        result = analyzer._validate_ollama_url(url)
+        assert result == url, (
+            f"_validate_ollama_url({url!r}) returned {result!r}, expected {url!r}. "
+            "Loopback URLs must pass validation."
+        )
+
+
+# ---------------------------------------------------------------------------
+# DOD-34 (structured-output) — JSON response populates all 7 fields correctly
+# ---------------------------------------------------------------------------
+
+def test_structured_json_response_populates_all_seven_fields(tmp_archive_db):
+    """Mocked Ollama JSON response (structured-output path) populates all 7 fields.
+
+    DoD trace: DOD-34 (structured-output integration)
+
+    This test exercises the PRIMARY parser path: Ollama returns
+    message.content as a JSON string (the result of the `format` schema
+    constraint).  The parser must extract all 7 fields from that JSON and
+    store them in the finding — NOT fall back to 'Insufficient data' defaults.
+
+    Uses _make_mock_llm_json_response so content is valid JSON, not 'key: value'
+    text.  Uses tmp_archive_db so no rows land in the production DB.
+
+    This is the defect regression test for Issue #322 / Spec #222:
+    qwen3:4b returns markdown/thinking output that bypassed the old text parser;
+    the new structured-output format parameter ensures clean JSON is returned and
+    this parser extracts all 7 fields reliably.
+    """
+    analyzer = _import_analyzer()
+
+    # Realistic finding that a qwen3:4b structured-output call would return
+    # for a port-map event showing SSH on 0.0.0.0 and a loopback service
+    json_fields = {
+        "observation": "SSH service is listening on all interfaces (0.0.0.0:22) and a local service is bound to 127.0.0.1:5432 (pid 8801)",
+        "evidence": "Port 22/tcp on 0.0.0.0 (pid 1234, sshd); port 5432/tcp on 127.0.0.1 (pid 8801, postgres)",
+        "basis": "OBSERVED",
+        "confidence": 0.92,
+        "severity": "medium",
+        "matches_baseline": "no",
+        "recommendation": "Verify that SSH wide binding on 0.0.0.0 is intentional; consider restricting to specific interfaces if remote access is not required from all networks.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(json_fields)
+
+    test_events = [
+        {
+            "source": "port_map_collector",
+            "event_type": "port_snapshot",
+            "data": json.dumps({
+                "listeners": [
+                    {"ip": "0.0.0.0", "port": 22, "proto": "tcp", "pid": 1234, "scope": "all"},
+                    {"ip": "127.0.0.1", "port": 5432, "proto": "tcp", "pid": 8801, "scope": "loopback"},
+                ],
+                "diff": [{"ip": "0.0.0.0", "port": 22, "proto": "tcp", "status": "unexpected_wide"}],
+            }),
+            "collected_at": "2026-06-22T10:00:00",
+        }
+    ]
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events(test_events, archive_db=tmp_archive_db)
+
+    # All 7 fields must be present
+    seven_fields = [
+        "observation", "evidence", "basis", "confidence",
+        "severity", "matches_baseline", "recommendation",
+    ]
+    missing = [f for f in seven_fields if f not in result]
+    assert not missing, (
+        f"analyze_events missing fields from JSON response: {missing}. "
+        f"Got: {list(result.keys())}"
+    )
+
+    # Fields must match the mocked JSON values — NOT the defaults
+    assert result["observation"] == json_fields["observation"], (
+        f"observation is default/wrong.\n"
+        f"  Expected: {json_fields['observation']!r}\n"
+        f"  Got:      {result['observation']!r}\n"
+        "The structured-output JSON parser must extract observation from message.content JSON."
+    )
+    assert result["evidence"] == json_fields["evidence"], (
+        f"evidence is default/wrong.\n"
+        f"  Expected: {json_fields['evidence']!r}\n"
+        f"  Got:      {result['evidence']!r}"
+    )
+    assert result["basis"] == "OBSERVED", (
+        f"basis expected 'OBSERVED', got {result['basis']!r}"
+    )
+    assert abs(float(result["confidence"]) - 0.92) < 0.001, (
+        f"confidence expected 0.92, got {result['confidence']!r}"
+    )
+    assert result["severity"] == "medium", (
+        f"severity expected 'medium', got {result['severity']!r}"
+    )
+    assert result["matches_baseline"] == "no", (
+        f"matches_baseline expected 'no', got {result['matches_baseline']!r}"
+    )
+    assert result["recommendation"] == json_fields["recommendation"], (
+        f"recommendation is default/wrong.\n"
+        f"  Expected: {json_fields['recommendation']!r}\n"
+        f"  Got:      {result['recommendation']!r}"
+    )
+
+    # Verify the observation does NOT match the "Insufficient data" default
+    assert result["observation"] != "Insufficient data to form an observation", (
+        "observation fell back to the default value — the JSON structured-output "
+        "parser is not extracting fields from message.content JSON. "
+        "This is the core defect (Issue #322 / Spec #222 regression)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-05/17 — build_analyze_payload: host pillar filters unexpected only
+# ---------------------------------------------------------------------------
+
+def test_build_analyze_payload_drops_baseline_ok_events():
+    """build_analyze_payload drops diff entries with status='baseline_ok'.
+
+    DoD trace: DOD-335-09, DOD-335-10 (#335 fe80/loopback de-noise).
+    Port events classified as 'baseline_ok' (loopback and fe80 listeners) must
+    NOT appear in the LLM analysis payload. If they leak through, every poll
+    generates a finding for harmless loopback/link-local ports.
+
+    Covers both explicit fe80 address and status='baseline_ok' in diff.
+    """
+    analyzer = _import_analyzer()
+
+    # A fe80 listener that diff_against_registry correctly labels baseline_ok
+    fe80_event = {
+        'source': 'port_map_collector',
+        'data': json.dumps({
+            'diff': [
+                {'ip': 'fe80:0000:0000:0000:0000:0000:0000:0001',
+                 'port': 39716, 'proto': 'tcp6', 'status': 'baseline_ok'},
+            ]
+        }),
+    }
+    # A loopback listener (127.0.0.1) also baseline_ok
+    loopback_event = {
+        'source': 'port_map_collector',
+        'data': json.dumps({
+            'diff': [
+                {'ip': '127.0.0.1', 'port': 5007, 'proto': 'tcp', 'status': 'baseline_ok'},
+            ]
+        }),
+    }
+
+    result = analyzer.build_analyze_payload([fe80_event, loopback_event])
+
+    assert result == [], (
+        f"build_analyze_payload kept {len(result)} baseline_ok events, expected []. "
+        "status='baseline_ok' events (loopback/fe80) must be dropped from the LLM payload. "
+        f"Got: {result}"
+    )
+
+
+def test_build_analyze_payload_host_pillar_filters_unexpected_only():
+    """build_analyze_payload keeps only diff entries with status != 'expected'.
+
+    DoD trace: DOD-326-05, DOD-326-17
+
+    Two port_map_collector events:
+      - one with status='unexpected' (port 3389) — must survive
+      - one with status='expected' (port 5007) — must be dropped
+
+    Fails pre-implementation: AttributeError (build_analyze_payload absent
+    from analyzer module).
+    """
+    analyzer = _import_analyzer()
+    events = [
+        {
+            'source': 'port_map_collector',
+            'data': json.dumps({
+                'diff': [{'ip': '0.0.0.0', 'port': 3389, 'proto': 'tcp', 'status': 'unexpected'}]
+            }),
+        },
+        {
+            'source': 'port_map_collector',
+            'data': json.dumps({
+                'diff': [{'ip': '127.0.0.1', 'port': 5007, 'proto': 'tcp', 'status': 'expected'}]
+            }),
+        },
+    ]
+    result = analyzer.build_analyze_payload(events)
+    assert any('3389' in str(e) for e in result), (
+        f"Port 3389 (status='unexpected') did not survive the filter. result={result}"
+    )
+    assert all('5007' not in str(e) for e in result), (
+        f"Port 5007 (status='expected') leaked through the filter. result={result}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-06/18 — build_analyze_payload: ai pillar filters flagged only
+# ---------------------------------------------------------------------------
+
+def test_build_analyze_payload_ai_pillar_filters_flagged_only():
+    """build_analyze_payload keeps only ai_activity events with at least one risk flag set.
+
+    DoD trace: DOD-326-06, DOD-326-18
+
+    Two ai_activity events:
+      - one with secrets_path=1 (target /home/user/.ssh/id_rsa) — must survive
+      - one with all flags 0 (clean read) — must be dropped
+
+    Asserts len(result)==1 and 'id_rsa' in str(result[0]).
+
+    Fails pre-implementation: AttributeError (build_analyze_payload absent).
+    """
+    analyzer = _import_analyzer()
+    flagged_event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Read',
+            'target_value': '/home/user/.ssh/id_rsa',
+            'cloud_mcp_egress': 0,
+            'secrets_path': 1,
+            'subagent_spawn': 0,
+            'network_command': 0,
+        }),
+    }
+    clean_event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Read',
+            'target_value': '/home/user/dev/bastion/analyzer.py',
+            'cloud_mcp_egress': 0,
+            'secrets_path': 0,
+            'subagent_spawn': 0,
+            'network_command': 0,
+        }),
+    }
+    result = analyzer.build_analyze_payload([flagged_event, clean_event])
+    assert len(result) == 1, (
+        f"Expected exactly 1 flagged event to survive; got {len(result)}. result={result}"
+    )
+    assert 'id_rsa' in str(result[0]), (
+        f"Flagged event (secrets_path=1, target=id_rsa) not in payload. result={result}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-07/19 — build_analyze_payload: empty diff returns empty list
+# ---------------------------------------------------------------------------
+
+def test_build_analyze_payload_empty_diff_returns_empty():
+    """build_analyze_payload returns [] when all diff entries are status='expected'.
+
+    DoD trace: DOD-326-07, DOD-326-19
+
+    One port_map_collector event with only an 'expected' diff entry.
+    Result must be an empty list.
+
+    Fails pre-implementation: AttributeError (build_analyze_payload absent).
+    """
+    analyzer = _import_analyzer()
+    events = [
+        {
+            'source': 'port_map_collector',
+            'data': json.dumps({
+                'diff': [{'ip': '127.0.0.1', 'port': 5007, 'proto': 'tcp', 'status': 'expected'}]
+            }),
+        },
+    ]
+    result = analyzer.build_analyze_payload(events)
+    assert result == [], (
+        f"Expected empty list when all diff entries are 'expected'; got {result}"
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-08/03 — task prompt forbids data structure description
+# ---------------------------------------------------------------------------
+
+def test_task_prompt_forbids_data_structure_description():
+    """analyzer.py source must contain the literal phrase 'Do not describe'.
+
+    DoD trace: DOD-326-08, DOD-326-03
+
+    The analyze_events user-message must instruct the LLM not to describe
+    the data structure or JSON format — only concrete artifacts. The phrase
+    'Do not describe' must appear in the source file (not just in a comment)
+    so that grep -c 'Do not describe' analyzer.py >= 1 passes.
+
+    Fails pre-implementation: AssertionError (phrase absent from current
+    user_message construction).
+    """
+    assert ANALYZER_PY.exists(), f"analyzer.py not found at {ANALYZER_PY}."
+    src = ANALYZER_PY.read_text(encoding='utf-8')
+    assert 'Do not describe' in src, (
+        "The phrase 'Do not describe' is not in analyzer.py. "
+        "Add it to the task prompt (user_message) in analyze_events to satisfy DOD-326-03. "
+        "Example: '...Do not describe the data structure or JSON format...'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-09/04 — task prompt names specific artifact
+# ---------------------------------------------------------------------------
+
+def test_task_prompt_names_artifact_for_port_payload():
+    """analyzer.py source must contain the literal phrase 'specific artifact'.
+
+    DoD trace: DOD-326-09, DOD-326-04
+
+    The analyze_events user-message must demand that the LLM name a specific
+    artifact (port number, IP, PID, tool name, file path) in its findings.
+    The phrase 'specific artifact' must appear in the source file so that
+    grep -c 'specific artifact' analyzer.py >= 1 passes.
+
+    Fails pre-implementation: AssertionError (phrase absent from current
+    user_message construction).
+    """
+    assert ANALYZER_PY.exists(), f"analyzer.py not found at {ANALYZER_PY}."
+    src = ANALYZER_PY.read_text(encoding='utf-8')
+    assert 'specific artifact' in src, (
+        "The phrase 'specific artifact' is not in analyzer.py. "
+        "Add it to the task prompt (user_message) in analyze_events to satisfy DOD-326-04. "
+        "Example: '...name the specific artifact (port number, IP address, ...)...'"
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-21 — per_artifact: 3 distinct salient events -> 3 findings
+# ---------------------------------------------------------------------------
+
+def test_per_artifact_three_distinct_events_produce_three_findings(tmp_path, monkeypatch):
+    """_analyze_job emits one finding per NEW salient artifact, not one per run.
+
+    DoD trace: DOD-326-21 (per_artifact test)
+
+    Setup:
+      - 3 distinct unexpected port events (different ports on different IPs)
+      - All new (not in flagged_artifacts)
+      - Mocked LLM returns a sharp single-artifact observation per call
+
+    Expected outcome: 3 findings in bastion-archive.db, 3 rows in flagged_artifacts.
+
+    Uses isolated tmp DBs so no production data is touched.
+    """
+    import sys
+    import sqlite3
+    import json
+    from unittest.mock import patch, MagicMock
+
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+
+    # Fresh module imports with isolated paths
+    for mod in list(sys.modules.keys()):
+        if mod in ("db", "analyzer", "daemon", "collector", "ai_collector"):
+            del sys.modules[mod]
+    sys.path.insert(0, str(BASTION_REPO))
+
+    import db as _db
+    bastion_db = tmp_path / "bastion.db"
+    archive_db = tmp_path / "bastion-archive.db"
+    _db.init_bastion_db(bastion_db)
+    _db.init_archive_db(archive_db)
+
+    # Insert 3 distinct unexpected port events into bastion.db
+    artifacts = [
+        {"source": "port_map_collector", "diff": [
+            {"ip": "0.0.0.0", "port": 27020, "proto": "tcp", "status": "unexpected"}]},
+        {"source": "port_map_collector", "diff": [
+            {"ip": "0.0.0.0", "port": 8888, "proto": "tcp", "status": "unexpected"}]},
+        {"source": "port_map_collector", "diff": [
+            {"ip": "127.0.0.1", "port": 9999, "proto": "tcp", "status": "unexpected"}]},
+    ]
+    conn = sqlite3.connect(str(bastion_db))
+    conn.execute("PRAGMA journal_mode=WAL")
+    for a in artifacts:
+        conn.execute(
+            "INSERT INTO events(source, event_type, data) VALUES (?,?,?)",
+            ("port_map_collector", "port_snapshot", json.dumps({"diff": a["diff"]})),
+        )
+    conn.commit()
+    conn.close()
+
+    # Build a mock LLM response that names the specific port
+    def _make_sharp_mock_response(obs_text: str):
+        content = json.dumps({
+            "observation": obs_text,
+            "evidence": "direct observation",
+            "basis": "OBSERVED",
+            "confidence": 0.9,
+            "severity": "medium",
+            "matches_baseline": "no",
+            "recommendation": "Investigate the open port.",
+        })
+        resp_body = json.dumps({"message": {"content": content}}).encode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = resp_body
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        return mock_resp
+
+    call_index = [0]
+    obs_texts = [
+        "tcp/27020 listening on 0.0.0.0",
+        "tcp/8888 listening on 0.0.0.0",
+        "tcp/9999 listening on 127.0.0.1",
+    ]
+
+    def _mock_urlopen(req, timeout=None):
+        obs = obs_texts[call_index[0] % len(obs_texts)]
+        call_index[0] += 1
+        return _make_sharp_mock_response(obs)
+
+    # Re-import daemon with the mocked paths
+    for mod in list(sys.modules.keys()):
+        if mod in ("daemon", "analyzer", "collector", "ai_collector"):
+            del sys.modules[mod]
+
+    import daemon as _daemon
+    _daemon.BASTION_DB = bastion_db
+    _daemon.ARCHIVE_DB = archive_db
+
+    with patch("urllib.request.urlopen", side_effect=_mock_urlopen):
+        _daemon._analyze_job()
+
+    # Verify 3 findings in archive DB
+    arc_conn = sqlite3.connect(str(archive_db))
+    finding_count = arc_conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
+    flagged_count = arc_conn.execute("SELECT COUNT(*) FROM flagged_artifacts").fetchone()[0]
+    arc_conn.close()
+
+    assert finding_count == 3, (
+        f"Expected 3 findings (one per artifact), got {finding_count}. "
+        "DOD-326-21: per_artifact test — each distinct salient artifact must produce one finding."
+    )
+    assert flagged_count == 3, (
+        f"Expected 3 flagged_artifacts rows, got {flagged_count}. "
+        "Each new artifact must be recorded in the dedup store."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-326-22 — dedup: same artifact analyzed twice -> only 1 finding
+# ---------------------------------------------------------------------------
+
+def test_dedup_same_artifact_not_reflagged(tmp_path, monkeypatch):
+    """The same artifact analyzed twice produces only 1 finding, 2nd is deduped.
+
+    DoD trace: DOD-326-22 (dedup test)
+
+    Setup:
+      - Run 1: 1 unexpected port event -> 1 finding, artifact recorded in flagged_artifacts
+      - Run 2 (same event reappears): artifact is in flagged_artifacts -> 0 new findings,
+        last_seen updated, total findings remains 1.
+
+    Uses isolated tmp DBs so no production data is touched.
+    """
+    import sys
+    import sqlite3
+    import json
+    from unittest.mock import patch, MagicMock
+
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+
+    for mod in list(sys.modules.keys()):
+        if mod in ("db", "analyzer", "daemon", "collector", "ai_collector"):
+            del sys.modules[mod]
+    sys.path.insert(0, str(BASTION_REPO))
+
+    import db as _db
+    bastion_db = tmp_path / "bastion.db"
+    archive_db = tmp_path / "bastion-archive.db"
+    _db.init_bastion_db(bastion_db)
+    _db.init_archive_db(archive_db)
+
+    # Insert 1 unexpected port event
+    diff_entry = {"ip": "0.0.0.0", "port": 3389, "proto": "tcp", "status": "unexpected"}
+    conn = sqlite3.connect(str(bastion_db))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "INSERT INTO events(source, event_type, data) VALUES (?,?,?)",
+        ("port_map_collector", "port_snapshot", json.dumps({"diff": [diff_entry]})),
+    )
+    conn.commit()
+    conn.close()
+
+    def _make_mock_response():
+        content = json.dumps({
+            "observation": "tcp/3389 (RDP) listening on 0.0.0.0",
+            "evidence": "direct observation",
+            "basis": "OBSERVED",
+            "confidence": 0.95,
+            "severity": "high",
+            "matches_baseline": "no",
+            "recommendation": "Restrict RDP to specific interfaces.",
+        })
+        resp_body = json.dumps({"message": {"content": content}}).encode("utf-8")
+        mock_resp = MagicMock()
+        mock_resp.read.return_value = resp_body
+        mock_resp.__enter__ = lambda s: s
+        mock_resp.__exit__ = MagicMock(return_value=False)
+        return mock_resp
+
+    for mod in list(sys.modules.keys()):
+        if mod in ("daemon", "analyzer", "collector", "ai_collector"):
+            del sys.modules[mod]
+
+    import daemon as _daemon
+    _daemon.BASTION_DB = bastion_db
+    _daemon.ARCHIVE_DB = archive_db
+
+    # Run 1 — new artifact, should produce 1 finding
+    with patch("urllib.request.urlopen", return_value=_make_mock_response()):
+        _daemon._analyze_job()
+
+    arc_conn = sqlite3.connect(str(archive_db))
+    after_run1 = arc_conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
+    flagged_after_run1 = arc_conn.execute("SELECT COUNT(*) FROM flagged_artifacts").fetchone()[0]
+    arc_conn.close()
+
+    assert after_run1 == 1, (
+        f"After run 1: expected 1 finding, got {after_run1}."
+    )
+    assert flagged_after_run1 == 1, (
+        f"After run 1: expected 1 flagged_artifacts row, got {flagged_after_run1}."
+    )
+
+    # Insert the same port event again (same artifact, new event id)
+    conn = sqlite3.connect(str(bastion_db))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "INSERT INTO events(source, event_type, data) VALUES (?,?,?)",
+        ("port_map_collector", "port_snapshot", json.dumps({"diff": [diff_entry]})),
+    )
+    conn.commit()
+    conn.close()
+
+    call_count = [0]
+
+    def _counting_urlopen(req, timeout=None):
+        call_count[0] += 1
+        return _make_mock_response()
+
+    # Run 2 — same artifact should be deduped, LLM should NOT be called
+    with patch("urllib.request.urlopen", side_effect=_counting_urlopen):
+        _daemon._analyze_job()
+
+    arc_conn = sqlite3.connect(str(archive_db))
+    after_run2 = arc_conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
+    last_seen = arc_conn.execute(
+        "SELECT last_seen FROM flagged_artifacts WHERE key=?",
+        ("port:tcp/3389@0.0.0.0",),
+    ).fetchone()
+    arc_conn.close()
+
+    assert after_run2 == 1, (
+        f"After run 2 (same artifact): expected still 1 finding, got {after_run2}. "
+        "DOD-326-22: dedup — the same artifact must not produce a second finding."
+    )
+    assert call_count[0] == 0, (
+        f"LLM was called {call_count[0]} time(s) during dedup run — should be 0. "
+        "A deduped artifact must not trigger a new LLM call."
+    )
+    assert last_seen is not None, (
+        "flagged_artifacts row for port:tcp/3389@0.0.0.0 not found after run 2."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-380-10c — evidence-grounding neutralization (behavioral)
+#
+# Proves that when the LLM's evidence field shares NO token with rendered_facts,
+# the ENTIRE finding is neutralized (severity → "none") rather than storing a
+# fabricated CRITICAL RDP claim on an unrelated ai_activity/curl event.
+#
+# Two tests:
+#   test_evidence_grounding_neutralizes_ungrounded_finding  — the MUST-FAIL path
+#   test_evidence_grounding_preserves_grounded_finding      — the positive path
+# ---------------------------------------------------------------------------
+
+def test_evidence_grounding_neutralizes_ungrounded_finding(tmp_archive_db):
+    """Ungrounded LLM response is neutralized: severity becomes 'none'.
+
+    DoD trace: DOD-380-10c (behavioral neutralization guard).
+
+    Setup:
+      Event: ai_activity with tool_name='Bash', target_value='curl https://brengel.com',
+             network_command=1.
+      Rendered facts contain tokens: ACTIVITY, NETWORK, COMMAND, Bash, curl,
+                                     https, brengel, com  (no port/TCP tokens).
+      Injected LLM response: claims observation='tcp/3389 (RDP) is listening on
+             0.0.0.0', evidence='tcp/3389 (RDP) 0.0.0.0 LISTEN', severity='critical'.
+
+    The evidence field ('tcp/3389 (RDP) 0.0.0.0 LISTEN') shares NO token with
+    the rendered facts, so evidence_grounded=False triggers full neutralization.
+
+    Asserts:
+      result["severity"] == "none"   (NOT the fabricated "critical")
+      "neutralized" in result["observation"].lower()
+    """
+    analyzer = _import_analyzer()
+
+    # ai_activity event — rendered_facts will contain Bash/curl/brengel tokens only.
+    # These have NO overlap with an RDP port-map claim.
+    benign_curl_event = {
+        "source": "ai_activity",
+        "data": json.dumps({
+            "tool_name": "Bash",
+            "target_value": "curl https://brengel.com",
+            "cloud_mcp_egress": 0,
+            "secrets_path": 0,
+            "subagent_spawn": 0,
+            "network_command": 1,
+        }),
+    }
+
+    # LLM fabricates an RDP finding — evidence has NO token shared with
+    # rendered_facts (no 'Bash', 'curl', 'brengel', 'NETWORK', 'COMMAND', etc.)
+    fabricated_rdp_fields = {
+        "observation": "tcp/3389 (RDP) is listening on 0.0.0.0 — a remote-desktop service reachable on every interface.",
+        "evidence": "tcp/3389 (RDP) 0.0.0.0 LISTEN",
+        "basis": "OBSERVED",
+        "confidence": 0.95,
+        "severity": "critical",
+        "matches_baseline": "no",
+        "recommendation": "Immediately restrict RDP access to authorized hosts.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(fabricated_rdp_fields)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events([benign_curl_event], archive_db=tmp_archive_db)
+
+    assert result["severity"] == "none", (
+        f"Ungrounded finding was NOT neutralized — severity is {result['severity']!r}, "
+        "expected 'none'. The evidence-grounding guard (DOD-380-10c) must set "
+        "severity='none' when the LLM's evidence shares no token with rendered_facts. "
+        f"Full result: {result}"
+    )
+    assert "neutralized" in result["observation"].lower(), (
+        f"Neutralized observation text missing 'neutralized' keyword. "
+        f"Got: {result['observation']!r}. "
+        "The grounding guard must replace the fabricated observation with honest "
+        "non-actionable text (constitution: evidence-or-silence)."
+    )
+
+
+def test_evidence_grounding_preserves_grounded_finding(tmp_archive_db):
+    """Grounded LLM response (evidence shares a token with rendered_facts) is stored unchanged.
+
+    DoD trace: DOD-380-10c (positive/pass-through path).
+
+    Setup:
+      Event: ai_activity with tool_name='Bash', target_value='curl https://brengel.com',
+             network_command=1.
+      Rendered facts token 'Bash' IS present in the injected LLM evidence.
+      LLM response: severity='medium'.
+
+    Grounded → evidence_grounded=True → NO neutralization.
+    The stored severity must equal the LLM's 'medium', not 'none'.
+    """
+    analyzer = _import_analyzer()
+
+    benign_curl_event = {
+        "source": "ai_activity",
+        "data": json.dumps({
+            "tool_name": "Bash",
+            "target_value": "curl https://brengel.com",
+            "cloud_mcp_egress": 0,
+            "secrets_path": 0,
+            "subagent_spawn": 0,
+            "network_command": 1,
+        }),
+    }
+
+    # Grounded response: evidence explicitly cites 'Bash' which is a token from
+    # rendered_facts → evidence_grounded=True → finding stored as-is.
+    grounded_fields = {
+        "observation": "A Bash command issued a network request to brengel.com.",
+        "evidence": "Bash tool executed: curl https://brengel.com (network_command=1)",
+        "basis": "OBSERVED",
+        "confidence": 0.7,
+        "severity": "medium",
+        "matches_baseline": "no",
+        "recommendation": "Review whether external curl calls from Claude sessions are expected.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(grounded_fields)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events([benign_curl_event], archive_db=tmp_archive_db)
+
+    assert result["severity"] == "medium", (
+        f"Grounded finding was incorrectly neutralized — severity is {result['severity']!r}, "
+        "expected 'medium'. When evidence shares a token with rendered_facts, the finding "
+        f"must be stored unchanged. Full result: {result}"
+    )
+    assert "neutralized" not in result["observation"].lower(), (
+        f"Grounded finding was incorrectly neutralized (observation contains 'neutralized'). "
+        f"Got: {result['observation']!r}. "
+        "A grounded finding must be stored verbatim, not replaced."
+    )

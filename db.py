@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""
+db.py — Bastion database initialization and settings helpers.
+
+Creates and initializes two SQLite databases:
+  - bastion.db (operational): events, settings tables
+  - bastion-archive.db (archive): incidents, findings tables
+
+Both databases use WAL journal mode.
+
+Usage:
+    import db
+    db.init_bastion_db(db_path)
+    db.init_archive_db(archive_path)
+
+Paths are env-overridable via BASTION_BASE_DIR.
+"""
+
+import logging
+import os
+import sqlite3
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# BASE_DIR — env-override for testing; default is ~/dev/bastion.
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(os.environ.get("BASTION_BASE_DIR", Path.home() / "dev" / "bastion"))
+BASTION_DB = BASE_DIR / "bastion.db"
+ARCHIVE_DB = BASE_DIR / "bastion-archive.db"
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Settings defaults — seeded on first run via INSERT OR IGNORE (idempotent).
+# ---------------------------------------------------------------------------
+SETTINGS_DEFAULTS = {
+    "health_port": "5007",
+    "ollama_url": "http://127.0.0.1:11434",
+    "ollama_model": "qwen3:4b",
+    "collector_interval_seconds": "60",
+    "ai_collector_interval_seconds": "300",
+    "trivy_collector_interval_seconds": "86400",
+    "remote_collector_enabled": "0",              # disabled by default (DOD-255-9)
+    "remote_collector_host": "",                  # e.g. "winhost"
+    "remote_collector_url": "",                   # e.g. "http://100.64.0.2:5009/spool"
+    "remote_collector_token": "",                 # shared secret; set via DB, never in tracked files
+    "remote_collector_interval_seconds": "300",   # pull every 5 min
+    "remote_collector_targets": "[]",             # JSON array of {host,url,token} dicts; overrides single-host when non-empty (Spec #271)
+    "analyzer_enabled": "0",
+    "log_level": "INFO",
+    # WS2 digest watermark — advances after each successful digest send (Spec #268)
+    "last_digested_finding_id": "0",
+}
+
+
+def init_bastion_db(db_path: Path) -> None:
+    """Create bastion.db, enable WAL, create events and settings tables, seed defaults.
+
+    Idempotent: CREATE TABLE IF NOT EXISTS + INSERT OR IGNORE for settings.
+    Safe to call multiple times without duplicating data.
+
+    DOD-4: creates events table
+    DOD-5: creates settings table
+    DOD-8: PRAGMA journal_mode=WAL
+    """
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS events (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            source       TEXT NOT NULL,
+            event_type   TEXT NOT NULL,
+            data         TEXT NOT NULL DEFAULT '{}',
+            collected_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+        """
+    )
+    for key, value in SETTINGS_DEFAULTS.items():
+        conn.execute(
+            "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
+            (key, value),
+        )
+    conn.commit()
+    conn.close()
+    logger.info("bastion.db initialized at %s", db_path)
+
+
+def init_archive_db(archive_db: Path) -> None:
+    """Create bastion-archive.db, enable WAL, create incidents, findings, and flagged_artifacts tables.
+
+    Idempotent: CREATE TABLE IF NOT EXISTS throughout.
+
+    DOD-6: creates incidents table
+    DOD-7: creates findings table
+    DOD-9: PRAGMA journal_mode=WAL
+    flagged_artifacts: dedup store for per-artifact analysis (spec #232 redesign)
+    """
+    archive_db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(archive_db))
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS incidents (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            title        TEXT NOT NULL DEFAULT '',
+            status       TEXT NOT NULL DEFAULT 'open',
+            created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+            resolved_at  TEXT
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS findings (
+            id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+            incident_id             INTEGER REFERENCES incidents(id),
+            observation             TEXT NOT NULL,
+            evidence                TEXT NOT NULL DEFAULT '[]',
+            basis                   TEXT NOT NULL DEFAULT 'OBSERVED',
+            confidence              REAL NOT NULL DEFAULT 0.0,
+            severity                TEXT NOT NULL DEFAULT 'none',
+            matches_baseline        TEXT NOT NULL DEFAULT 'unknown',
+            recommendation          TEXT NOT NULL DEFAULT '',
+            prompt_template_version TEXT NOT NULL,
+            model_tag               TEXT NOT NULL,
+            raw_json                TEXT,
+            finding_error           TEXT,
+            created_at              TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS flagged_artifacts (
+            key        TEXT PRIMARY KEY,
+            first_seen TEXT NOT NULL DEFAULT (datetime('now')),
+            last_seen  TEXT NOT NULL DEFAULT (datetime('now')),
+            finding_id INTEGER REFERENCES findings(id)
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+    logger.info("bastion-archive.db initialized at %s", archive_db)
+
+
+def get_setting(key: str, default: str | None = None, db_path: Path | None = None) -> str | None:
+    """Read one setting from bastion.db. Returns default if absent or on error."""
+    path = db_path or BASTION_DB
+    try:
+        conn = sqlite3.connect(str(path))
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (key,)
+        ).fetchone()
+        conn.close()
+        return row[0] if row else default
+    except Exception as exc:
+        logger.warning("get_setting(%r) failed: %s", key, exc)
+        return default

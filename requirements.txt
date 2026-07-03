@@ -1,0 +1,7 @@
+Flask>=3.0,<4
+Flask-Cors>=4.0,<7
+APScheduler>=3.10,<4
+prometheus-client>=0.20,<1
+mcp>=1.20,<2
+PyYAML>=6.0,<7
+pytest>=9.0,<10

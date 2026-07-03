@@ -1,0 +1,18 @@
+[Unit]
+Description=Bastion — resident security intelligence
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/bastion
+Environment=BASTION_PORT=5007
+ExecStartPre=/opt/bastion/.venv/bin/python3 /opt/bastion/daemon.py --init-only
+ExecStart=/opt/bastion/.venv/bin/python3 /opt/bastion/daemon.py
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastion
+
+[Install]
+WantedBy=default.target

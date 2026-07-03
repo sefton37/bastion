@@ -1,0 +1,9 @@
+[Unit]
+Description=Bastion daily digest — fire at 07:00 local time
+
+[Timer]
+OnCalendar=*-*-* 07:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

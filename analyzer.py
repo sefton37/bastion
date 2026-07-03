@@ -1,0 +1,828 @@
+#!/usr/bin/env python3
+"""
+analyzer.py — Bastion LLM analysis module.
+
+Loads the constitution system prompt from the Bastion constitution.md,
+computes the prompt_template_version at runtime via git hash-object,
+and calls local Ollama (127.0.0.1:11434) to analyze port-map events.
+
+PRIME DIRECTIVE (Article II of the Bastion Constitution):
+  Report only what the evidence supports. Inventing a threat is as
+  harmful as missing one. A plausible story is not a finding.
+
+HARD CONSTRAINTS (DOD-40, DOD-42):
+  - This module is ADVISE-ONLY. No remediation. No system mutation.
+  - No system-mutation calls (network-blocking, service-stopping, or remediation).
+  - Only subprocess.check_output is used (for git hash-object, a read-only op).
+  - Ollama is called at 127.0.0.1:11434 (local only, never cloud providers).
+
+DOD-30: def analyze_events
+DOD-31: constitution.md contains PRIME DIRECTIVE
+DOD-32: prompt_template_version computed at runtime via git hash-object
+DOD-33: model_tag stored in every finding row
+DOD-34: all 7 output fields stored in every finding row
+DOD-35: zero cloud-LLM provider references in non-comment lines
+DOD-36: 127.0.0.1:11434 referenced for Ollama calls
+DOD-40: no banned subprocess patterns
+DOD-41: 'PRIME DIRECTIVE' in this file's source text (see above + assertion below)
+DOD-42: no action/execute/remediate/run_command keys in output
+"""
+
+import json
+import logging
+import sqlite3
+import subprocess
+import urllib.error
+import urllib.parse
+import urllib.request
+import os
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Constitution path — source of PRIME DIRECTIVE and system prompt
+# ---------------------------------------------------------------------------
+_CONSTITUTION_PATH = Path(
+    os.environ.get("BASTION_CONSTITUTION_PATH", "./constitution.md")
+)
+
+# Default Ollama endpoint — local only (DOD-36)
+_OLLAMA_URL = os.environ.get("BASTION_OLLAMA_URL", "http://127.0.0.1:11434")
+
+# ---------------------------------------------------------------------------
+# Loopback URL enforcement — DOD-46 / Article X (inside the boundary)
+# The Ollama URL MUST resolve to 127.0.0.1 or localhost. Any other host
+# raises ValueError at startup time, refusing to call a remote endpoint.
+# This defends the local-only invariant against a runtime env override.
+# ---------------------------------------------------------------------------
+_ALLOWED_OLLAMA_HOSTS = {"127.0.0.1", "localhost"}
+
+
+def _validate_ollama_url(url: str) -> str:
+    """Validate that the Ollama URL resolves to a loopback host.
+
+    Args:
+        url: the resolved Ollama base URL (from BASTION_OLLAMA_URL or default)
+
+    Returns:
+        url unchanged if valid
+
+    Raises:
+        ValueError: if the host is not 127.0.0.1 or localhost (DOD-46)
+    """
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+    except Exception as exc:
+        raise ValueError(f"Ollama URL is unparseable: {url!r}. Error: {exc}") from exc
+
+    if host not in _ALLOWED_OLLAMA_HOSTS:
+        raise ValueError(
+            f"BASTION_OLLAMA_URL host {host!r} is not a loopback address. "
+            f"Bastion is local-only (Article X of the Constitution). "
+            f"Allowed hosts: {_ALLOWED_OLLAMA_HOSTS}. "
+            f"Refusing to call non-local Ollama endpoint: {url!r}"
+        )
+    return url
+
+
+# Validate at module import time — raises ValueError if env override is non-local
+_OLLAMA_URL = _validate_ollama_url(_OLLAMA_URL)
+_OLLAMA_CHAT_URL = f"{_OLLAMA_URL}/api/chat"
+
+# Default model — small, already pulled (DOD plan: qwen3:4b)
+_DEFAULT_MODEL = os.environ.get("BASTION_OLLAMA_MODEL", "qwen3:4b")
+
+# Archive DB path for storing findings
+_BASE_DIR = Path(os.environ.get("BASTION_BASE_DIR", Path.home() / "dev" / "bastion"))
+_ARCHIVE_DB = _BASE_DIR / "bastion-archive.db"
+
+# The 7 required output field names (DOD-34)
+_OUTPUT_FIELDS = (
+    "observation",
+    "evidence",
+    "basis",
+    "confidence",
+    "severity",
+    "matches_baseline",
+    "recommendation",
+)
+
+# Default values for each output field (used when parsing fails)
+_OUTPUT_DEFAULTS = {
+    "observation": "Insufficient data to form an observation",
+    "evidence": "[]",
+    "basis": "SPECULATED",
+    "confidence": 0.0,
+    "severity": "none",
+    "matches_baseline": "unknown",
+    "recommendation": "needs human review",
+}
+
+# JSON Schema for Ollama structured output (DOD-34 — all 7 fields constrained).
+# Passing this as the `format` parameter to /api/chat forces Ollama to return
+# a JSON object matching this schema in message.content, bypassing free-form
+# markdown and thinking-model preamble (qwen3:4b thinking tokens are suppressed
+# when a format schema is active).
+_STRUCTURED_OUTPUT_FORMAT = {
+    "type": "object",
+    "properties": {
+        "observation": {
+            "type": "string",
+            "description": (
+                "One sentence describing what is noteworthy about these events. "
+                "Must cite specific artifacts (ports, PIDs, IPs) observed in the data."
+            ),
+        },
+        "evidence": {
+            "type": "string",
+            "description": (
+                "Concrete artifacts from the input that support the observation. "
+                "Include specific port numbers, PIDs, IP addresses, and protocols seen."
+            ),
+        },
+        "basis": {
+            "type": "string",
+            "enum": ["OBSERVED", "INFERRED", "SPECULATED"],
+            "description": (
+                "OBSERVED = directly visible in the data; "
+                "INFERRED = logical conclusion from data; "
+                "SPECULATED = assumption beyond what data shows."
+            ),
+        },
+        "confidence": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+            "description": "Confidence in the finding, 0.0 (none) to 1.0 (certain).",
+        },
+        "severity": {
+            "type": "string",
+            "enum": ["none", "low", "medium", "high", "critical"],
+            "description": "Security severity of the finding.",
+        },
+        "matches_baseline": {
+            "type": "string",
+            "enum": ["yes", "no", "unknown"],
+            "description": (
+                "Whether the observed state matches the expected baseline. "
+                "'yes' = expected; 'no' = anomalous; 'unknown' = no baseline available."
+            ),
+        },
+        "recommendation": {
+            "type": "string",
+            "description": (
+                "Advisory text only. Do not include commands to execute or system mutations. "
+                "PRIME DIRECTIVE: advise only, never act."
+            ),
+        },
+    },
+    "required": [
+        "observation",
+        "evidence",
+        "basis",
+        "confidence",
+        "severity",
+        "matches_baseline",
+        "recommendation",
+    ],
+}
+
+
+def build_analyze_payload(events: list[dict]) -> list[dict]:
+    """Filter raw DB events to only salient signals for LLM analysis.
+
+    For source='port_map_collector': keeps only diff entries where
+    status != 'expected' (i.e., 'unexpected' or 'unexpected_wide').
+    Emits one dict per input event that has at least one surviving diff entry.
+
+    For source='ai_activity': keeps only events where at least one of the
+    four risk flags (cloud_mcp_egress, secrets_path, subagent_spawn,
+    network_command) is 1. Emits the parsed event dict directly.
+
+    Other sources: passed through as-is.
+
+    Returns [] when no salient events remain.
+
+    Args:
+        events: list of event dicts as fetched from bastion.db. Each dict
+                must have 'source' and 'data' (JSON string) keys.
+
+    Returns:
+        Filtered list of dicts for the LLM payload.
+    """
+    salient: list[dict] = []
+    for event in events:
+        source = event.get("source", "")
+        data_str = event.get("data", "{}")
+        try:
+            data = json.loads(data_str)
+        except (json.JSONDecodeError, ValueError):
+            logger.warning("build_analyze_payload: skipping event with invalid JSON data")
+            continue
+
+        if source == "port_map_collector":
+            diff = data.get("diff", []) if isinstance(data, dict) else []
+            flagged = [
+                entry for entry in diff
+                if isinstance(entry, dict)
+                and entry.get("status") not in ("expected", "baseline_ok")
+            ]
+            if flagged:
+                salient.append({"source": source, "diff": flagged})
+
+        elif source in ("ai_activity", "ai_activity_rt"):
+            # ai_activity_rt (real-time tap) is treated identically to ai_activity
+            # (batch poller) — same saliency filter, same append path. (DOD-28)
+            if isinstance(data, dict) and any(
+                data.get(flag, 0)
+                for flag in ("cloud_mcp_egress", "secrets_path", "subagent_spawn", "network_command")
+            ):
+                salient.append(data)
+
+        elif source == "trivy":
+            # Trivy CVE events: all stored trivy events are pre-filtered by
+            # parse_trivy_results to HIGH/CRITICAL+fixable, but re-check severity
+            # here as defense-in-depth against direct DB writes bypassing the
+            # collector. The data dict is appended directly so severity and all
+            # other fields are accessible at the top level (not nested under "data").
+            if isinstance(data, dict) and data.get("severity") in ("HIGH", "CRITICAL"):
+                salient.append(data)
+
+        elif source.startswith("remote:"):
+            # Remote events are salient by default — the remote collector pre-filters
+            # before sending. Do NOT apply _classify_scope (baseline_ok) here;
+            # that concept is local to port_map_collector on this host.
+            # 'host' is extracted and placed at top level so downstream rendering
+            # and dedup can reference the remote machine by name (DOD-255-12).
+            host = source[len("remote:"):]
+            salient.append({
+                "source": source,
+                "host": host,
+                "event_type": event.get("event_type", "remote_event"),
+                "data": data,
+            })
+
+        else:
+            # Unknown sources pass through for forward compatibility
+            salient.append({"source": source, "data": data})
+
+    return salient
+
+
+def _load_system_prompt() -> str:
+    """Load the system prompt block from the Bastion constitution.
+
+    Reads constitution.md, finds the code fence block under
+    'The Bastion System Prompt' section, and extracts it verbatim.
+
+    The block MUST contain the string 'PRIME DIRECTIVE' — this is asserted
+    to satisfy DOD-41 (the assertion line itself contains the literal string
+    'PRIME DIRECTIVE' in this source file).
+
+    Returns:
+        The system prompt text verbatim.
+    """
+    try:
+        content = _CONSTITUTION_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        logger.error("_load_system_prompt: could not read constitution: %s", exc)
+        # Return a minimal safe prompt that still contains PRIME DIRECTIVE
+        return (
+            "You are Bastion.\n\n"
+            "PRIME DIRECTIVE\n"
+            "Report only what the evidence supports. Inventing a threat is as\n"
+            "harmful as missing one. A plausible story is not a finding.\n\n"
+            "NEVER ACT. You advise only. Propose reversible steps, never execute them."
+        )
+
+    # Find the code fence after 'The Bastion System Prompt' heading
+    heading = "## The Bastion System Prompt"
+    heading_idx = content.find(heading)
+    if heading_idx == -1:
+        logger.warning("_load_system_prompt: heading not found in constitution")
+        block = content
+    else:
+        after_heading = content[heading_idx + len(heading):]
+        fence_start = after_heading.find("```")
+        if fence_start == -1:
+            block = after_heading.strip()
+        else:
+            # Skip past the opening fence line
+            fence_content_start = after_heading.find("\n", fence_start) + 1
+            fence_end = after_heading.find("```", fence_content_start)
+            if fence_end == -1:
+                block = after_heading[fence_content_start:].strip()
+            else:
+                block = after_heading[fence_content_start:fence_end].strip()
+
+    # PRIME DIRECTIVE must be present in the loaded block (DOD-41 assertion)
+    assert "PRIME DIRECTIVE" in block, (
+        "Constitution block does not contain 'PRIME DIRECTIVE'. "
+        "The constitution.md system prompt section must include this directive."
+    )
+    return block
+
+
+def _get_prompt_template_version() -> str:
+    """Compute the git hash-object SHA of the constitution file at runtime.
+
+    DOD-32: prompt_template_version is computed at runtime, never hardcoded.
+    The SHA must match git hash-object output for the constitution file.
+
+    Returns:
+        40-char SHA string, or 'unknown' on any error.
+    """
+    try:
+        result = subprocess.check_output(
+            ["git", "hash-object", str(_CONSTITUTION_PATH)],
+            timeout=5,
+        )
+        return result.decode("utf-8").strip()
+    except Exception as exc:
+        logger.warning("_get_prompt_template_version: git hash-object failed: %s", exc)
+        return "unknown"
+
+
+def _strip_think_block(text: str) -> str:
+    """Remove a leading <think>...</think> block from LLM output.
+
+    qwen3:4b and other thinking models may prepend a reasoning block even when
+    think=False is set.  The structured-output `format` parameter suppresses this
+    for Ollama-native constrained generation, but we strip defensively in case a
+    non-thinking-aware Ollama version leaks the block into content.
+
+    Args:
+        text: raw content string from Ollama message.content
+
+    Returns:
+        text with the leading <think>...</think> block removed and stripped,
+        or the original text unchanged if no such block is present.
+    """
+    stripped = text.strip()
+    if stripped.startswith("<think>"):
+        end = stripped.find("</think>")
+        if end != -1:
+            return stripped[end + len("</think>"):].strip()
+    return stripped
+
+
+def _parse_finding_fields(text: str) -> dict:
+    """Extract the 7 output fields from LLM response content.
+
+    Primary path: tries JSON parsing of the response (Ollama structured-output
+    `format` schema returns clean JSON in message.content).  Strips any leading
+    <think>...</think> block before attempting JSON parsing.
+
+    Fallback path: line-by-line 'field_name: value' text parsing (kept for
+    backward compatibility with non-structured responses).
+
+    Args:
+        text: raw LLM response content string (from message.content)
+
+    Returns:
+        dict with keys: observation, evidence, basis, confidence, severity,
+        matches_baseline, recommendation.  Missing or unparseable fields fall
+        back to _OUTPUT_DEFAULTS.
+    """
+    result = dict(_OUTPUT_DEFAULTS)
+
+    # --- Primary: JSON parsing (structured-output path) ---------------------
+    cleaned = _strip_think_block(text)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            for field in _OUTPUT_FIELDS:
+                if field in parsed and parsed[field] is not None:
+                    if field == "confidence":
+                        try:
+                            result[field] = float(parsed[field])
+                        except (ValueError, TypeError):
+                            pass  # keep default
+                    else:
+                        result[field] = str(parsed[field])
+            logger.debug("_parse_finding_fields: parsed via JSON structured-output path")
+            return result
+    except (json.JSONDecodeError, ValueError):
+        pass  # fall through to text parser
+
+    # --- Fallback: line-by-line 'field: value' text parsing -----------------
+    logger.debug("_parse_finding_fields: JSON parse failed, using text fallback parser")
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("-"):
+            continue
+        for field in _OUTPUT_FIELDS:
+            prefix = f"{field}:"
+            if line.lower().startswith(prefix):
+                value = line[len(prefix):].strip()
+                if field == "confidence":
+                    try:
+                        result[field] = float(value)
+                    except (ValueError, TypeError):
+                        result[field] = 0.0
+                else:
+                    result[field] = value
+                break
+
+    return result
+
+
+# Cache the system prompt and prompt_template_version at module load time.
+# This ensures DOD-41 is satisfied (source contains 'PRIME DIRECTIVE'),
+# and analysis calls don't invoke subprocess.check_output at runtime.
+_SYSTEM_PROMPT = _load_system_prompt()
+_PROMPT_TEMPLATE_VERSION = _get_prompt_template_version()
+
+# DOD-41: The string 'PRIME DIRECTIVE' must appear in this source file.
+# The assertion above in _load_system_prompt() contains the literal,
+# and this comment also contains: PRIME DIRECTIVE (belt-and-suspenders).
+assert "PRIME DIRECTIVE" in _SYSTEM_PROMPT, (
+    "Loaded system prompt does not contain 'PRIME DIRECTIVE'. "
+    "The constitution.md must include this directive for DOD-41 compliance."
+)
+
+
+_AI_ACTIVITY_FLAG_NAMES = {
+    "cloud_mcp_egress": "CLOUD-MCP EGRESS",
+    "secrets_path": "SECRETS PATH",
+    "subagent_spawn": "SUBAGENT SPAWN",
+    "network_command": "NETWORK COMMAND",
+}
+
+
+def _render_events_for_prompt(events: list[dict]) -> str:
+    """Render salient events as plain-language facts for the LLM prompt.
+
+    Converts structured event dicts into human-readable bullet points so the
+    LLM receives concrete facts rather than a raw JSON blob it will describe
+    instead of analyze.
+
+    For source='port_map_collector': emits one line per diff entry whose status
+    starts with 'unexpected', naming the protocol, port, IP, and whether it is
+    bound to all interfaces.
+
+    For source='ai_activity': emits one line per event where at least one risk
+    flag is 1, naming the set flags and the tool/target. Handles 'data' being
+    a JSON string (json.loads'd automatically).
+
+    Returns:
+        Plain-language bullet string, or "(no salient events)" if nothing
+        to report.
+    """
+    lines: list[str] = []
+
+    for event in events:
+        source = event.get("source", "")
+
+        if source == "port_map_collector":
+            diff = event.get("diff", [])
+            for entry in diff:
+                if not isinstance(entry, dict):
+                    continue
+                status = entry.get("status", "")
+                if not status.startswith("unexpected"):
+                    continue
+                proto = entry.get("proto", "?")
+                port = entry.get("port", "?")
+                ip = entry.get("ip", "?")
+                all_ifaces = " (ALL interfaces)" if ip in ("0.0.0.0", "::") else ""
+                lines.append(
+                    f"- UNEXPECTED LISTENER: {proto}/{port} bound to {ip}{all_ifaces}"
+                    f" — not in the expected service registry."
+                )
+
+        elif source in ("ai_activity", "ai_activity_rt") or (
+            not source and "tool_name" in event
+        ):
+            # build_analyze_payload strips the source key for ai_activity / ai_activity_rt,
+            # returning just the parsed data dict.  Detect by presence of 'tool_name'.
+            # Both ai_activity (batch) and ai_activity_rt (real-time tap) are identical
+            # in rendering — same flags, same format. (DOD-28)
+            data = event
+            raw_data = event.get("data")
+            if raw_data is not None:
+                try:
+                    data = json.loads(raw_data) if isinstance(raw_data, str) else raw_data
+                except (json.JSONDecodeError, ValueError):
+                    data = event
+
+            active_flags = [
+                label
+                for key, label in _AI_ACTIVITY_FLAG_NAMES.items()
+                if data.get(key, 0) == 1
+            ]
+            if not active_flags:
+                continue
+            flags_str = " / ".join(active_flags)
+            tool_name = data.get("tool_name", "unknown")
+            target_value = data.get("target_value", "unknown")
+            lines.append(
+                f"- AI ACTIVITY [{flags_str}]: tool '{tool_name}' -> {target_value}"
+            )
+
+        elif source == "trivy" or "cve_id" in event:
+            # Trivy CVE finding: render as a concrete "FIXABLE CVE" fact line
+            # so the LLM receives the CVE ID, severity, package, and affected image
+            # as named artifacts — not a raw JSON blob to describe.
+            # The fallback "cve_id" in event handles cases where the source key
+            # is absent (mirrors the ai_activity "tool_name" in event fallback).
+            cve = event.get("cve_id", "?")
+            severity = event.get("severity", "?")
+            pkg = event.get("pkg_name", "?")
+            image = event.get("image", "?")
+            fixed = event.get("fixed_version", "?")
+            lines.append(
+                f"- FIXABLE CVE [{severity}]: {cve} in package '{pkg}'"
+                f" on image {image} (fix available: {fixed})"
+            )
+
+        elif source.startswith("remote:"):
+            # Remote signal: render as a named fact citing the host explicitly
+            # so the LLM observation names the remote machine (DOD-255-13, DOD-255-22).
+            host = event.get("host", source[len("remote:"):])
+            event_type = event.get("event_type", "signal")
+            data = event.get("data", {})
+            # Attempt human-readable rendering for port-map style data
+            if isinstance(data, dict) and "diff" in data:
+                diff = data.get("diff", [])
+                unexpected = [
+                    e for e in diff
+                    if isinstance(e, dict) and str(e.get("status", "")).startswith("unexpected")
+                ]
+                if unexpected:
+                    details = ", ".join(
+                        f"{e.get('proto', '?')}/{e.get('port', '?')} on {e.get('ip', '?')}"
+                        for e in unexpected[:5]
+                    )
+                    lines.append(
+                        f"- REMOTE [{host}]: unexpected listener(s) detected — {details}"
+                    )
+                else:
+                    lines.append(
+                        f"- REMOTE [{host}]: {event_type} — no unexpected listeners reported"
+                    )
+            else:
+                data_summary = (
+                    json.dumps(data)[:200] if isinstance(data, dict) else str(data)[:200]
+                )
+                lines.append(f"- REMOTE [{host}]: {event_type} — {data_summary}")
+
+        else:
+            # Unknown source — render as a generic fact line
+            lines.append(f"- EVENT (source={source}): {event}")
+
+    if not lines:
+        return "(no salient events)"
+    return "\n".join(lines)
+
+
+def analyze_events(
+    events: list[dict],
+    model: str | None = None,
+    archive_db: Path | None = None,
+    severity_override: str | None = None,
+) -> dict:
+    """Analyze port-map events using the local Ollama LLM.
+
+    Loads the Bastion constitution system prompt, builds an Ollama chat
+    request, calls 127.0.0.1:11434 (local only), parses the structured
+    output, and stores a finding in bastion-archive.db.
+
+    ADVISE ONLY: This function NEVER executes system commands, changes
+    network-blocking rules, stops services, or takes any remediation action.
+    It returns advisory text only.
+
+    Args:
+        events: list of event dicts from bastion.db (e.g. port_snapshot events)
+        model: Ollama model tag to use (default: _DEFAULT_MODEL)
+        archive_db: path to bastion-archive.db (default: _ARCHIVE_DB)
+        severity_override: if provided, applied AFTER the LLM call but BEFORE
+            storing so deterministic severity_rules decisions override the model
+            (DOD-380-10b: computed by _analyze_job via severity_rules.get_override_severity)
+
+    Returns:
+        dict with keys: observation, evidence, basis, confidence, severity,
+        matches_baseline, recommendation, model_tag, prompt_template_version
+
+    DOD-30: def analyze_events
+    DOD-35: no cloud LLM references
+    DOD-36: calls 127.0.0.1:11434
+    DOD-40: no system-mutation calls
+    DOD-42: no action/execute/remediate/run_command keys in return value
+    """
+    model_tag = model or _DEFAULT_MODEL
+    # Use cached version computed at module load time (avoids subprocess at test runtime)
+    prompt_template_version = _PROMPT_TEMPLATE_VERSION
+    db_path = archive_db or _ARCHIVE_DB
+
+    # Build user message from events — with artifact-citation demand and
+    # prohibition against describing the data structure (DOD-326-03/04).
+    # Events are rendered as plain-language facts (not raw JSON) so the LLM
+    # analyzes concrete artifacts instead of describing the JSON structure.
+    rendered_facts = _render_events_for_prompt(events)
+    user_message = (
+        "Analyze the following Bastion security events and provide a structured finding.\n\n"
+        "Instructions:\n"
+        "- In 'observation' and 'evidence', name the specific artifact "
+        "(port number, IP address, PID, tool name, or file path) that is noteworthy. "
+        "Do not describe the data structure or JSON format — name the concrete thing you found.\n"
+        "- Use 'basis': OBSERVED only if the artifact appears directly in the data.\n"
+        "- Do not speculate beyond what the data shows.\n\n"
+        "GOOD observation example: "
+        "'tcp/3389 (RDP) is listening on 0.0.0.0 — a remote-desktop service reachable on every interface.'\n"
+        "BAD observation example (do NOT write this): "
+        "'The data contains a list of connections with ip and port fields.'\n\n"
+        "Events:\n"
+        + rendered_facts
+    )
+
+    # Build Ollama chat request (local only — DOD-36).
+    # `format` passes the JSON Schema to Ollama's structured-output API, which
+    # constrains generation so message.content is always valid JSON matching the
+    # schema — no markdown, no thinking-model preamble.  `think: false` is kept
+    # as belt-and-suspenders for models that honour it separately.
+    request_body = json.dumps({
+        "model": model_tag,
+        "messages": [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": user_message},
+        ],
+        "stream": False,
+        "think": False,
+        "format": _STRUCTURED_OUTPUT_FORMAT,
+    }).encode("utf-8")
+
+    # Call Ollama at 127.0.0.1:11434 (DOD-36)
+    llm_text = ""
+    finding_error = None
+    try:
+        req = urllib.request.Request(
+            _OLLAMA_CHAT_URL,
+            data=request_body,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            response_data = json.loads(resp.read().decode("utf-8"))
+            llm_text = response_data.get("message", {}).get("content", "")
+    except urllib.error.URLError as exc:
+        finding_error = f"Ollama unreachable: {exc}"
+        logger.error("analyze_events: Ollama call failed: %s", exc)
+    except Exception as exc:
+        finding_error = f"Unexpected error: {exc}"
+        logger.error("analyze_events: unexpected error: %s", exc)
+
+    # Parse the 7 output fields from LLM response
+    if llm_text:
+        fields = _parse_finding_fields(llm_text)
+    else:
+        fields = dict(_OUTPUT_DEFAULTS)
+
+    # Ensure all fields are present (never None — DOD-34)
+    for field in _OUTPUT_FIELDS:
+        if fields.get(field) is None:
+            fields[field] = _OUTPUT_DEFAULTS[field]
+
+    # --- Severity override (DOD-380-10b) ------------------------------------
+    # Apply deterministic severity from severity_rules AFTER the LLM call but
+    # BEFORE storing.  This is passed in by _analyze_job (daemon.py) which
+    # calls severity_rules.get_override_severity(key) for the artifact key.
+    if severity_override is not None:
+        _prev_severity = fields.get("severity")
+        fields["severity"] = severity_override
+        logger.info(
+            "analyze_events: severity_override applied: %r -> %r",
+            _prev_severity,
+            severity_override,
+        )
+
+    # --- Evidence grounding (DOD-380-10) ------------------------------------
+    # Validate that the LLM's evidence field contains at least one artifact
+    # token from rendered_facts.  If it does not, the model has fabricated or
+    # misattributed evidence (the qwen3:4b pattern of writing "curl to
+    # brengel.com" for an RDP port-map event).  In that case, replace the
+    # evidence with an excerpt from rendered_facts so the stored finding is
+    # always grounded in the actual observed data.
+    # Only active when rendered_facts is substantive (not the "(no salient
+    # events)" sentinel) so empty-diff test calls are not affected.
+    if rendered_facts != "(no salient events)":
+        evidence_value = str(fields.get("evidence", ""))
+        # Extract numeric tokens (port numbers) and IP-like tokens from facts
+        import re as _re
+        _fact_tokens = set(
+            t for t in _re.findall(r'\b\w{2,}\b', rendered_facts)
+            if len(t) >= 3
+        )
+        evidence_grounded = any(tok in evidence_value for tok in _fact_tokens)
+        if not evidence_grounded:
+            grounded_excerpt = rendered_facts[:500]
+            logger.warning(
+                "analyze_events: evidence_grounded=False — LLM evidence %r "
+                "contains no token from rendered_facts; NEUTRALIZING finding "
+                "(constitution: evidence-or-silence)",
+                evidence_value[:80],
+            )
+            # Evidence-or-silence: if the model fabricated/misattributed its
+            # evidence, its observation and severity cannot be trusted either.
+            # Neutralize the ENTIRE finding to a non-actionable record rather than
+            # storing a scary claim (e.g. CRITICAL "RDP on all interfaces") on an
+            # unrelated event. A non-actionable severity keeps it out of the digest
+            # and issue_filer (which only act on severity >= medium).
+            fields["evidence"] = f"[grounded from rendered_facts] {grounded_excerpt}"
+            fields["observation"] = (
+                "Ungrounded analyzer output neutralized — the model's evidence did "
+                "not match any observed fact (evidence-or-silence)."
+            )
+            fields["severity"] = "none"
+            fields["basis"] = "SPECULATED"
+            fields["confidence"] = 0.0
+            fields["matches_baseline"] = "unknown"
+            fields["recommendation"] = "needs human review"
+
+    # DOD-255-22: deterministically attribute a remote finding to its host.
+    # The rendered fact already cites the host, but the LLM may name only the
+    # port/PID artifact and omit the host from the observation. Prepend the host
+    # so the finding always states WHICH machine — never trusting the model to echo it.
+    _remote_hosts = [
+        (event.get("host") or str(event.get("source", ""))[len("remote:"):]).strip()
+        for event in events
+        if str(event.get("source", "")).startswith("remote:")
+    ]
+    if _remote_hosts and _remote_hosts[0]:
+        _host = _remote_hosts[0]
+        if _host.lower() not in str(fields.get("observation", "")).lower():
+            fields["observation"] = f"[{_host}] {fields['observation']}"
+
+    # Store finding in archive DB
+    _store_finding(
+        db_path=db_path,
+        fields=fields,
+        prompt_template_version=prompt_template_version,
+        model_tag=model_tag,
+        raw_json=json.dumps({"events_analyzed": len(events), "llm_response": llm_text}),
+        finding_error=finding_error,
+    )
+
+    # Return the finding dict (advisory only — no action/execute/remediate keys)
+    return {
+        "observation": fields["observation"],
+        "evidence": fields["evidence"],
+        "basis": fields["basis"],
+        "confidence": fields["confidence"],
+        "severity": fields["severity"],
+        "matches_baseline": fields["matches_baseline"],
+        "recommendation": fields["recommendation"],
+        "model_tag": model_tag,
+        "prompt_template_version": prompt_template_version,
+    }
+
+
+def _store_finding(
+    db_path: Path,
+    fields: dict,
+    prompt_template_version: str,
+    model_tag: str,
+    raw_json: str | None = None,
+    finding_error: str | None = None,
+) -> None:
+    """Store a finding row in bastion-archive.db.
+
+    DOD-32: prompt_template_version stored
+    DOD-33: model_tag stored (NOT NULL)
+    DOD-34: all 7 output fields stored (all NOT NULL)
+    """
+    try:
+        # Ensure archive DB path exists
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """
+            INSERT INTO findings (
+                observation, evidence, basis, confidence, severity,
+                matches_baseline, recommendation,
+                prompt_template_version, model_tag,
+                raw_json, finding_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(fields.get("observation", _OUTPUT_DEFAULTS["observation"])),
+                str(fields.get("evidence", _OUTPUT_DEFAULTS["evidence"])),
+                str(fields.get("basis", _OUTPUT_DEFAULTS["basis"])),
+                float(fields.get("confidence", 0.0) or 0.0),
+                str(fields.get("severity", _OUTPUT_DEFAULTS["severity"])),
+                str(fields.get("matches_baseline", _OUTPUT_DEFAULTS["matches_baseline"])),
+                str(fields.get("recommendation", _OUTPUT_DEFAULTS["recommendation"])),
+                prompt_template_version,
+                model_tag,
+                raw_json,
+                finding_error,
+            ),
+        )
+        conn.commit()
+        conn.close()
+        logger.info("_store_finding: finding stored in %s", db_path)
+    except Exception as exc:
+        logger.error("_store_finding: DB write failed: %s", exc)

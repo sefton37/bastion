@@ -1,0 +1,11 @@
+[Unit]
+Description=Bastion liveness pillar — critical-service + disk health findings
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bastion
+ExecStart=/opt/bastion/.venv/bin/python3 /opt/bastion/liveness_collector.py
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastion-liveness

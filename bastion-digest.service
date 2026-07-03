@@ -1,0 +1,11 @@
+[Unit]
+Description=Bastion daily findings digest emailer
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bastion
+ExecStart=/opt/bastion/.venv/bin/python3 /opt/bastion/digest.py
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastion-digest
