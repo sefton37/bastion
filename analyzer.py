@@ -512,8 +512,15 @@ def _render_events_for_prompt(events: list[dict]) -> str:
                 port = entry.get("port", "?")
                 ip = entry.get("ip", "?")
                 all_ifaces = " (ALL interfaces)" if ip in ("0.0.0.0", "::") else ""
+                # Spec #295 A3 — real_exposure (collector.classify_exposure's
+                # tier: internet/lan/tailnet/local) is rendered here so the
+                # LLM has firewall/docker-publish context, not just the raw
+                # bind address. 'exposure' is None for non-all-interfaces
+                # entries (diff_against_registry only computes it there).
+                exposure = entry.get("exposure") or "unknown"
                 lines.append(
                     f"- UNEXPECTED LISTENER: {proto}/{port} bound to {ip}{all_ifaces}"
+                    f" (exposure: {exposure})"
                     f" — not in the expected service registry."
                 )
 

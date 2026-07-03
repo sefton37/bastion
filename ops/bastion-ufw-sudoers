@@ -1,0 +1,36 @@
+# bastion-ufw-sudoers — narrow, read-only sudoers grant for the Bastion
+# port-map collector (Spec #295, A2: firewall/exposure ingest).
+#
+# Grants passwordless execution of EXACTLY ONE read-only ufw command (the
+# verbose status listing below) and nothing else. This lets collector.py's
+# get_ufw_allow_set() learn the host firewall's ALLOW rules WITHOUT making
+# the Bastion daemon itself root (Constitution Art. X: unprivileged by
+# default; any privilege escalation must be minimal, narrowly scoped, and
+# auditable).
+#
+# This grant does NOT authorize enabling/disabling ufw, adding/removing
+# rules, or any other ufw subcommand — the verbose status listing only
+# reads current firewall state, it cannot mutate it.
+#
+# --- Installation (OPS FOLLOW-UP — NOT performed by this commit) ---
+#
+#   1. Replace BASTION_USER below with the actual unprivileged account the
+#      bastion daemon runs as.
+#   2. sudo cp ops/bastion-ufw-sudoers /etc/sudoers.d/bastion-ufw
+#   3. sudo chmod 0440 /etc/sudoers.d/bastion-ufw
+#   4. sudo visudo -c   # validate syntax before it takes effect
+#
+# Until this file is installed, the collector's non-interactive sudo call
+# fails with a sudo authentication error and collector.get_ufw_allow_set()
+# returns an empty, "unavailable" result — diff_against_registry() treats
+# that as UNKNOWN (not "nothing is allowed") and falls back to its
+# pre-Spec-#295 behavior, so Bastion is never blinded by a missing install.
+#
+# Precedent: same narrow-grant pattern as the 2026-06-22
+# 50-ollama-restart.rules polkit rule (a single passwordless action, no
+# broader privilege).
+#
+# The directive below grants no password prompt for exactly this one
+# read-only command and no other sudo command:
+
+BASTION_USER ALL=(root) NOPASSWD: /usr/sbin/ufw status verbose

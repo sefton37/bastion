@@ -46,6 +46,7 @@ SETTINGS_DEFAULTS = {
     "remote_collector_token": "",                 # shared secret; set via DB, never in tracked files
     "remote_collector_interval_seconds": "300",   # pull every 5 min
     "remote_collector_targets": "[]",             # JSON array of {host,url,token} dicts; overrides single-host when non-empty (Spec #271)
+    "wan_forwarded_ports": "[]",                  # JSON array of declared WAN-forwarded "port/proto" strings, e.g. ["19132/udp"] (Spec #295, A2). Setting key: 'wan_forwarded_ports'.
     "analyzer_enabled": "0",
     "log_level": "INFO",
     # WS2 digest watermark — advances after each successful digest send (Spec #268)
