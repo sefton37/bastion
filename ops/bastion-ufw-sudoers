@@ -14,11 +14,16 @@
 #
 # --- Installation (OPS FOLLOW-UP — NOT performed by this commit) ---
 #
-#   1. Replace BASTION_USER below with the actual unprivileged account the
-#      bastion daemon runs as.
-#   2. sudo cp ops/bastion-ufw-sudoers /etc/sudoers.d/bastion-ufw
-#   3. sudo chmod 0440 /etc/sudoers.d/bastion-ufw
-#   4. sudo visudo -c   # validate syntax before it takes effect
+# Substitute BASTION_USER with the account the bastion daemon runs as (its
+# systemd --user owner) AT INSTALL TIME, so the real username lives only in
+# /etc/sudoers.d, never in this (public) repo. A plain `cp` WITHOUT the
+# substitution leaves BASTION_USER as an undefined User_Alias and the grant
+# matches no one ("referenced but not defined"):
+#
+#   sed "s/^BASTION_USER /$USER /" ops/bastion-ufw-sudoers \
+#     | sudo tee /etc/sudoers.d/bastion-ufw >/dev/null
+#   sudo chmod 0440 /etc/sudoers.d/bastion-ufw
+#   sudo visudo -c   # must show NO "referenced but not defined" warning
 #
 # Until this file is installed, the collector's non-interactive sudo call
 # fails with a sudo authentication error and collector.get_ufw_allow_set()
