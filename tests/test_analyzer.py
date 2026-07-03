@@ -1221,3 +1221,307 @@ def test_evidence_grounding_preserves_grounded_finding(tmp_archive_db):
         f"Got: {result['observation']!r}. "
         "A grounded finding must be stored verbatim, not replaced."
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec #296 (issue #418) — observation-grounding gate
+#
+# The EXISTING evidence_grounded check (above) only validates that the LLM's
+# EVIDENCE field overlaps rendered_facts. It does NOT validate that the
+# OBSERVATION itself only names artifacts that are actually grounded — which
+# is exactly how fabricated finding id 3894 slipped through: the evidence
+# text ("network command output") shared tokens with the real ai_activity
+# rendered facts (so evidence_grounded=True), while the OBSERVATION
+# separately fabricated an unrelated "tcp/3389 (RDP) is listening on
+# 0.0.0.0" claim that named an artifact absent from both the evidence and
+# the facts.
+#
+# This new, SYMMETRIC check closes that gap: every concrete artifact named
+# in the OBSERVATION (port number, proto token, service token, file path)
+# must appear in the evidence (or rendered_facts), or the whole finding is
+# neutralized using the same downgrade shape as evidence_grounded.
+#
+# Five tests below:
+#   test_observation_grounding_neutralizes_ungrounded_observation  — MUST-FAIL path (RDP/3389)
+#   test_observation_grounding_preserves_grounded_observation      — positive/pass-through path
+#   test_finding_3894_tuple_classifies_ungrounded                  — direct unit test of the
+#                                                                     real fabricated finding's tuple
+#   test_observation_grounding_generalizes_beyond_rdp_3389         — adversarial-check closer:
+#                                                                     proves the mechanism is not
+#                                                                     special-cased to port 3389/RDP
+#   test_observation_grounding_neutralizes_ungrounded_file_path    — file-path artifact coverage
+# ---------------------------------------------------------------------------
+
+def test_observation_grounding_neutralizes_ungrounded_observation(tmp_archive_db):
+    """LLM observation names tcp/3389 (RDP) but the event is an unrelated curl Bash command.
+
+    DoD trace: DOD-4 (behavior CORE #1).
+
+    Setup mirrors the real defect behind fabricated finding id 3894: the
+    EVIDENCE text genuinely overlaps rendered_facts (so the EXISTING
+    evidence_grounded check passes and does NOT neutralize on its own) —
+    isolating this test to the NEW observation-grounding check. The
+    OBSERVATION separately claims 'tcp/3389 (RDP) is listening on 0.0.0.0',
+    an artifact absent from both the evidence and the facts.
+
+    Asserts:
+      result["severity"] == "none"
+      result["basis"] == "SPECULATED"
+      result["confidence"] == 0.0
+      "neutralized" in result["observation"]
+    """
+    analyzer = _import_analyzer()
+
+    # ai_activity event: a Bash curl-to-github command. Rendered facts will
+    # contain tokens ACTIVITY, NETWORK, COMMAND, Bash, curl, github, com —
+    # no port/RDP tokens whatsoever.
+    curl_to_github_event = {
+        "source": "ai_activity",
+        "data": json.dumps({
+            "tool_name": "Bash",
+            "target_value": "curl -sL https://raw.githubusercontent.com/evanw/webgl-water/master/shaders/water.frag",
+            "cloud_mcp_egress": 0,
+            "secrets_path": 0,
+            "subagent_spawn": 0,
+            "network_command": 1,
+        }),
+    }
+
+    # LLM's evidence field DOES overlap rendered_facts (Bash/curl/github
+    # tokens) so evidence_grounded (the EXISTING check) is True — this
+    # isolates the failure to the NEW observation-grounding check.
+    fabricated_rdp_fields = {
+        "observation": "tcp/3389 (RDP) is listening on 0.0.0.0 — a remote-desktop service reachable on every interface.",
+        "evidence": "Bash command executed: curl -sL https://raw.githubusercontent.com/evanw/webgl-water/master/shaders/water.frag (network_command=1)",
+        "basis": "OBSERVED",
+        "confidence": 0.9,
+        "severity": "high",
+        "matches_baseline": "no",
+        "recommendation": "Immediately restrict RDP access to authorized hosts.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(fabricated_rdp_fields)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events([curl_to_github_event], archive_db=tmp_archive_db)
+
+    assert result["severity"] == "none", (
+        f"Ungrounded observation ('tcp/3389 (RDP)...') was NOT neutralized — "
+        f"severity is {result['severity']!r}, expected 'none'. The new "
+        "observation-grounding check (Spec #296) must fire when the "
+        "observation names an artifact absent from the evidence/facts, even "
+        "when the existing evidence_grounded check passes. "
+        f"Full result: {result}"
+    )
+    assert result["basis"] == "SPECULATED", (
+        f"basis is {result['basis']!r}, expected 'SPECULATED' after "
+        f"observation-grounding neutralization. Full result: {result}"
+    )
+    assert result["confidence"] == 0.0, (
+        f"confidence is {result['confidence']!r}, expected 0.0 after "
+        f"observation-grounding neutralization. Full result: {result}"
+    )
+    assert "neutralized" in result["observation"].lower(), (
+        f"Neutralized observation text missing 'neutralized' keyword. "
+        f"Got: {result['observation']!r}."
+    )
+
+
+def test_observation_grounding_preserves_grounded_observation(tmp_archive_db):
+    """LLM observation names tcp/3389 (RDP) AND the event genuinely is an RDP port-map event.
+
+    DoD trace: DOD-5 (behavior CORE #2, symmetry / no over-fire).
+
+    Setup: a real port_map_collector diff entry for tcp/3389 on 0.0.0.0 (the
+    genuine article the fabricated findings were falsely impersonating). The
+    LLM's evidence explicitly cites tcp/3389/RDP too, so every artifact named
+    in the observation is grounded.
+
+    Asserts the finding is NOT neutralized: severity/basis preserved as the
+    LLM returned them, no 'neutralized' text — proving the new check does
+    not over-fire on a legitimate finding where observation and evidence
+    describe the same artifact.
+    """
+    analyzer = _import_analyzer()
+
+    real_rdp_portmap_event = {
+        "source": "port_map_collector",
+        "diff": [
+            {"ip": "0.0.0.0", "port": 3389, "proto": "tcp", "status": "unexpected"},
+        ],
+    }
+
+    grounded_rdp_fields = {
+        "observation": "tcp/3389 (RDP) is listening on 0.0.0.0 — a remote-desktop service reachable on every interface.",
+        "evidence": "tcp/3389 (RDP) bound to 0.0.0.0 — UNEXPECTED LISTENER not in the expected service registry.",
+        "basis": "OBSERVED",
+        "confidence": 0.95,
+        "severity": "high",
+        "matches_baseline": "no",
+        "recommendation": "Restrict RDP access to authorized hosts only.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(grounded_rdp_fields)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events([real_rdp_portmap_event], archive_db=tmp_archive_db)
+
+    assert result["severity"] == "high", (
+        f"Grounded RDP observation was incorrectly neutralized — severity is "
+        f"{result['severity']!r}, expected 'high'. When every artifact named "
+        "in the observation (tcp/3389/RDP) is present in the evidence, the "
+        f"finding must be stored unchanged. Full result: {result}"
+    )
+    assert result["basis"] == "OBSERVED", (
+        f"basis is {result['basis']!r}, expected 'OBSERVED' (unchanged) for "
+        f"a grounded observation. Full result: {result}"
+    )
+    assert "neutralized" not in result["observation"].lower(), (
+        f"Grounded observation was incorrectly neutralized. "
+        f"Got: {result['observation']!r}."
+    )
+
+
+def test_finding_3894_tuple_classifies_ungrounded():
+    """The real fabricated finding 3894's (observation, evidence) tuple classifies as ungrounded.
+
+    DoD trace: DOD-6 (behavior CORE #3, real regression).
+
+    Direct unit test of `_observation_grounded`, using finding 3894's actual
+    observation text (verified live in bastion-archive.db per Spec #296 §4)
+    against evidence/rendered_facts that describe an unrelated ai_activity
+    network command — no 3389/RDP tokens anywhere. Proves the exact tuple
+    that produced the fabricated HIGH finding is now classified ungrounded.
+    """
+    analyzer = _import_analyzer()
+
+    observation = (
+        "tcp/3389 (RDP) is listening on 0.0.0.0 — a remote-desktop service "
+        "reachable on every interface"
+    )
+    evidence = "network command output"
+    rendered_facts = (
+        "- AI ACTIVITY [NETWORK COMMAND]: tool 'Bash' -> curl -sL "
+        "\"https://raw.githubusercontent.com/evanw/webgl-water/master/shaders/water.frag\""
+    )
+
+    result = analyzer._observation_grounded(
+        observation=observation,
+        evidence=evidence,
+        rendered_facts=rendered_facts,
+    )
+
+    assert result is False, (
+        f"_observation_grounded returned {result!r} for finding 3894's real "
+        "(observation, evidence) tuple, expected False. Neither the evidence "
+        "nor rendered_facts contain '3389' or 'RDP' — this tuple is the exact "
+        "shape of the production defect Spec #296 exists to close."
+    )
+
+
+def test_observation_grounding_generalizes_beyond_rdp_3389(tmp_archive_db):
+    """The mechanism generalizes to a DIFFERENT artifact (tcp/22 SSH), not special-cased to 3389/RDP.
+
+    DoD trace: DOD-9 (adversarial-check closer).
+
+    Setup: an unrelated Trivy CVE finding (package/image/CVE id — no
+    port/service tokens). The LLM's evidence genuinely overlaps
+    rendered_facts (so the EXISTING evidence_grounded check passes), but the
+    observation separately fabricates 'tcp/22 (SSH) is exposed to the
+    internet' — an artifact absent from both evidence and facts.
+
+    Asserts the finding IS neutralized, proving the observation-grounding
+    check is a general artifact-extraction mechanism, not a hardcoded
+    3389/RDP special case.
+    """
+    analyzer = _import_analyzer()
+
+    cve_event = {
+        "source": "trivy",
+        "cve_id": "CVE-2024-9999",
+        "severity": "HIGH",
+        "pkg_name": "libcurl",
+        "image": "portfolio-chat:latest",
+        "fixed_version": "8.5.0",
+    }
+
+    fabricated_ssh_fields = {
+        "observation": "tcp/22 (SSH) is exposed to the internet, allowing remote login from anywhere.",
+        "evidence": "CVE-2024-9999 found in package libcurl on image portfolio-chat:latest (severity HIGH, fix available 8.5.0)",
+        "basis": "OBSERVED",
+        "confidence": 0.9,
+        "severity": "high",
+        "matches_baseline": "no",
+        "recommendation": "Upgrade libcurl to 8.5.0 and restrict SSH access.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(fabricated_ssh_fields)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events([cve_event], archive_db=tmp_archive_db)
+
+    assert result["severity"] == "none", (
+        f"Ungrounded observation ('tcp/22 (SSH)...') on an unrelated CVE "
+        f"finding was NOT neutralized — severity is {result['severity']!r}, "
+        "expected 'none'. This proves the observation-grounding check must "
+        "not be special-cased to port 3389/RDP. "
+        f"Full result: {result}"
+    )
+    assert "neutralized" in result["observation"].lower(), (
+        f"Neutralized observation text missing 'neutralized' keyword. "
+        f"Got: {result['observation']!r}."
+    )
+
+
+def test_observation_grounding_neutralizes_ungrounded_file_path(tmp_archive_db):
+    """LLM observation names a file path (/etc/shadow) absent from the evidence.
+
+    DoD trace: DOD-10 (file-path artifact coverage).
+
+    Setup: an ai_activity event where a Read tool accessed a config file
+    (config.yaml). The LLM's evidence genuinely overlaps rendered_facts
+    (Read/tool/config.yaml/secrets_path tokens), but the observation
+    separately fabricates a claim about '/etc/shadow' being read — a file
+    path absent from both the evidence and the facts.
+
+    Asserts the finding IS neutralized, covering the file-path artifact type
+    (one of the four kinds the spec names: port, protocol, service, path).
+    """
+    analyzer = _import_analyzer()
+
+    config_read_event = {
+        "source": "ai_activity",
+        "data": json.dumps({
+            "tool_name": "Read",
+            "target_value": "/home/user/dev/app/config.yaml",
+            "cloud_mcp_egress": 0,
+            "secrets_path": 1,
+            "subagent_spawn": 0,
+            "network_command": 0,
+        }),
+    }
+
+    fabricated_shadow_fields = {
+        "observation": "The file /etc/shadow was read, exposing system password hashes.",
+        "evidence": "Read tool accessed /home/user/dev/app/config.yaml (secrets_path=1)",
+        "basis": "OBSERVED",
+        "confidence": 0.9,
+        "severity": "critical",
+        "matches_baseline": "no",
+        "recommendation": "Immediately audit access to /etc/shadow.",
+    }
+
+    mock_resp = _make_mock_llm_json_response(fabricated_shadow_fields)
+
+    with patch("urllib.request.urlopen", return_value=mock_resp):
+        result = analyzer.analyze_events([config_read_event], archive_db=tmp_archive_db)
+
+    assert result["severity"] == "none", (
+        f"Ungrounded observation naming '/etc/shadow' (absent from evidence) "
+        f"was NOT neutralized — severity is {result['severity']!r}, expected "
+        f"'none'. Full result: {result}"
+    )
+    assert "neutralized" in result["observation"].lower(), (
+        f"Neutralized observation text missing 'neutralized' keyword. "
+        f"Got: {result['observation']!r}."
+    )

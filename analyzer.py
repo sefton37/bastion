@@ -602,6 +602,135 @@ def _render_events_for_prompt(events: list[dict]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Observation grounding (Spec #296, issue #418)
+#
+# The EXISTING evidence-grounding block (below, in analyze_events) validates
+# that the LLM's EVIDENCE field overlaps rendered_facts. It does NOT catch a
+# fabricated OBSERVATION whose own artifact claim (a port number, service
+# name, or file path) is absent from both the evidence and the facts — the
+# exact defect behind fabricated finding id 3894, where the evidence text
+# ("network command output") happened to share tokens with the real
+# ai_activity rendered facts while the observation separately invented an
+# unrelated "tcp/3389 (RDP) is listening on 0.0.0.0" claim.
+#
+# _extract_observation_artifacts / _observation_grounded add a SYMMETRIC
+# check: every concrete artifact named in the OBSERVATION must appear in the
+# evidence (or rendered_facts), or the finding is neutralized. To avoid
+# over-firing on legitimate findings (a real port-map evidence line often
+# names the port number but not the derived service word, e.g. "UNEXPECTED
+# LISTENER: tcp/3389 bound to 0.0.0.0" never spells out "RDP"), grounding is
+# anchored on HARD artifacts (port numbers, file paths) — those MUST appear.
+# Service names and bare proto tokens (RDP/SSH/tcp/udp/...) are SOFT/derived
+# and are not independently required once a hard artifact from the same
+# observation is already grounded.
+# ---------------------------------------------------------------------------
+
+_OBSERVATION_SERVICE_TOKENS = (
+    "RDP", "SSH", "HTTP", "HTTPS", "FTP", "SFTP", "SMB", "TELNET", "VNC",
+    "SMTP", "DNS", "MYSQL", "POSTGRES", "POSTGRESQL", "REDIS", "MONGODB",
+    "LDAP", "KERBEROS", "WINRM", "RPC", "NFS",
+)
+
+# NOTE (#296 Gate-3 decision, 2026-07-03): grounding is anchored on HARD
+# artifacts (port numbers, file paths) only. Grounding a natural-language
+# SERVICE claim ("RDP", "Remote Desktop Protocol", ...) via string matching is
+# fundamentally leaky (synonyms/substrings defeat any token whitelist — proven
+# by the #296 re-audit). The compound case — a *real* port carrying a
+# *fabricated* service label that inflates severity — is handled at the
+# severity layer by Spec #295 (exposure-ranked severity: a firewall-blocked
+# port stays low regardless of the LLM's service label), not by trying to parse
+# English here. So service tokens are extracted (for the no-hard-artifact
+# fallback) but are NOT independently required when a hard artifact grounds.
+
+
+def _extract_observation_artifacts(text: str) -> set[str]:
+    """Extract concrete artifact tokens from an observation/evidence string.
+
+    Returns a set of type-prefixed strings so callers can distinguish HARD
+    artifacts (must be grounded) from SOFT/derived ones:
+      - "port:<n>"    — a port number, e.g. from "tcp/3389" or "port 3389"
+      - "proto:<p>"   — a protocol token, e.g. "tcp" / "udp"
+      - "service:<S>" — a known service name, e.g. "RDP" / "SSH" / "HTTP"
+      - "path:<p>"    — a filesystem path, e.g. "/etc/shadow" / "~/.ssh/id_rsa"
+
+    DOD-1: this function exists.
+    """
+    import re as _re
+
+    artifacts: set[str] = set()
+
+    # proto/port pairs, e.g. "tcp/3389", "udp/53"
+    for m in _re.finditer(r'\b(tcp|udp)/(\d{1,5})\b', text, _re.IGNORECASE):
+        artifacts.add(f"proto:{m.group(1).lower()}")
+        artifacts.add(f"port:{m.group(2)}")
+
+    # standalone "port NNNN" mentions (no proto prefix)
+    for m in _re.finditer(r'\bport\s+(\d{1,5})\b', text, _re.IGNORECASE):
+        artifacts.add(f"port:{m.group(1)}")
+
+    # known service tokens
+    for svc in _OBSERVATION_SERVICE_TOKENS:
+        if _re.search(rf'\b{svc}\b', text, _re.IGNORECASE):
+            artifacts.add(f"service:{svc}")
+
+    # filesystem paths — require at least 2 slash-delimited segments so a
+    # bare "/3389" (from a "tcp/3389" proto/port pair) is never mistaken for
+    # a path artifact. Not preceded by ':' so "https://..." URLs don't anchor
+    # a spurious match at their double-slash.
+    for m in _re.finditer(r'(?<!:)~?(?:/[\w.\-]+){2,}', text):
+        artifacts.add(f"path:{m.group(0)}")
+
+    return artifacts
+
+
+def _observation_grounded(observation: str, evidence: str, rendered_facts: str) -> bool:
+    """True iff every concrete artifact named in `observation` is supported.
+
+    An artifact is "supported" if it appears (literally, for paths; as a
+    whole-token match, for ports/protos/services) in `evidence` or
+    `rendered_facts`.
+
+    Grounding is anchored on HARD artifacts (port numbers, file paths) — if
+    the observation names any, ALL of them must be supported, and once they
+    are, SOFT/derived tokens (service names, bare proto tokens) are not
+    independently required (a legit finding's evidence often names the port
+    but never spells out the derived service word). If the observation names
+    no hard artifact at all, fall back to requiring its soft tokens (if any)
+    to be supported, so an observation is never allowed to fabricate a claim
+    with nothing at all to ground it.
+
+    An observation with no extractable artifacts (pure prose, nothing
+    concrete to check) is trivially grounded.
+
+    DOD-2: this function exists.
+    """
+    import re as _re
+
+    artifacts = _extract_observation_artifacts(observation)
+    if not artifacts:
+        return True
+
+    combined = f"{evidence}\n{rendered_facts}"
+
+    def _supported(artifact: str) -> bool:
+        kind, _, value = artifact.partition(":")
+        if kind == "path":
+            return value in combined
+        # port / proto / service — whole-token match (case-insensitive for
+        # proto/service; ports are digits so case is irrelevant).
+        return _re.search(rf'\b{_re.escape(value)}\b', combined, _re.IGNORECASE) is not None
+
+    hard = {a for a in artifacts if a.startswith("port:") or a.startswith("path:")}
+    soft = {a for a in artifacts if a.startswith("proto:") or a.startswith("service:")}
+
+    if hard:
+        return all(_supported(a) for a in hard)
+
+    # No hard artifact named at all — require the soft tokens to hold up.
+    return all(_supported(a) for a in soft)
+
+
 def analyze_events(
     events: list[dict],
     model: str | None = None,
@@ -777,6 +906,39 @@ def analyze_events(
             fields["observation"] = (
                 "Ungrounded analyzer output neutralized — the model's evidence did "
                 "not match any observed fact (evidence-or-silence)."
+            )
+            fields["severity"] = "none"
+            fields["basis"] = "SPECULATED"
+            fields["confidence"] = 0.0
+            fields["matches_baseline"] = "unknown"
+            fields["recommendation"] = "needs human review"
+
+    # --- Observation grounding (Spec #296, issue #418) ----------------------
+    # SYMMETRIC to the evidence-grounding block above: that block validates
+    # evidence-vs-facts; this validates observation-vs-(evidence+facts). It
+    # closes the gap that let fabricated finding id 3894 through — evidence
+    # text can genuinely overlap rendered_facts (evidence_grounded=True)
+    # while the OBSERVATION separately names an unrelated artifact (a port
+    # number, service name, or file path) that appears nowhere in the
+    # evidence or the facts. Additive: does not alter the evidence_grounded
+    # check or its thresholds above. Same "(no salient events)" guard so
+    # empty-diff test calls are unaffected.
+    if rendered_facts != "(no salient events)":
+        observation_value = str(fields.get("observation", ""))
+        evidence_value = str(fields.get("evidence", ""))
+        if not _observation_grounded(observation_value, evidence_value, rendered_facts):
+            logger.warning(
+                "analyze_events: observation_grounded=False — LLM observation %r "
+                "names an artifact absent from evidence/rendered_facts; "
+                "NEUTRALIZING finding (constitution: evidence-or-silence)",
+                observation_value[:80],
+            )
+            # Same downgrade shape as the evidence-grounding block: the
+            # observation fabricated/misattributed a concrete artifact claim,
+            # so severity/basis/confidence cannot be trusted either.
+            fields["observation"] = (
+                "Ungrounded analyzer output neutralized — the model's observation "
+                "named an artifact absent from the evidence/facts (evidence-or-silence)."
             )
             fields["severity"] = "none"
             fields["basis"] = "SPECULATED"
