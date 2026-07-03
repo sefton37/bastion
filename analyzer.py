@@ -32,6 +32,7 @@ import json
 import logging
 import sqlite3
 import subprocess
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -93,6 +94,29 @@ _OLLAMA_CHAT_URL = f"{_OLLAMA_URL}/api/chat"
 
 # Default model — small, already pulled (DOD plan: qwen3:4b)
 _DEFAULT_MODEL = os.environ.get("BASTION_OLLAMA_MODEL", "qwen3:4b")
+
+# ---------------------------------------------------------------------------
+# CPU-fallback / GPU-coexistence (Spec #286, part 1a).
+#
+# decoherence-imagegen's SDXL server can pin ~13.3GB of VRAM idle, which
+# CUDA-OOM-wedges the analyzer if it also tries to run on GPU. Default the
+# analyzer to CPU (num_gpu=0) so it never contends for VRAM; an operator who
+# wants GPU inference back (e.g. once SDXL idle-unload is deployed) can opt
+# back in via BASTION_OLLAMA_NUM_GPU.
+# ---------------------------------------------------------------------------
+BASTION_OLLAMA_NUM_GPU = int(os.environ.get("BASTION_OLLAMA_NUM_GPU", "0"))
+
+# ---------------------------------------------------------------------------
+# Bounded retry/backoff around the Ollama call (Spec #286, part 1b-iv).
+#
+# A transient Ollama/GPU outage must not permanently drop a finding (the
+# defect that poisoned findings 3881-3888). Retry a small, bounded number of
+# times with a short backoff between attempts -- must stay well under the
+# daemon's 120s analyze-cycle budget (_ANALYZE_INTERVAL_SECONDS in daemon.py),
+# never open-ended.
+# ---------------------------------------------------------------------------
+_OLLAMA_MAX_ATTEMPTS = 3
+_OLLAMA_RETRY_BACKOFF_SECONDS = 2
 
 # Archive DB path for storing findings
 _BASE_DIR = Path(os.environ.get("BASTION_BASE_DIR", Path.home() / "dev" / "bastion"))
@@ -643,6 +667,9 @@ def analyze_events(
     # constrains generation so message.content is always valid JSON matching the
     # schema — no markdown, no thinking-model preamble.  `think: false` is kept
     # as belt-and-suspenders for models that honour it separately.
+    # options.num_gpu threads the CPU-fallback knob into the request body
+    # (DOD-1-01/DOD-1-02, Spec #286 part 1a) so the analyzer never contends
+    # with decoherence-imagegen's SDXL server for VRAM.
     request_body = json.dumps({
         "model": model_tag,
         "messages": [
@@ -652,27 +679,43 @@ def analyze_events(
         "stream": False,
         "think": False,
         "format": _STRUCTURED_OUTPUT_FORMAT,
+        "options": {"num_gpu": BASTION_OLLAMA_NUM_GPU},
     }).encode("utf-8")
 
-    # Call Ollama at 127.0.0.1:11434 (DOD-36)
+    # Call Ollama at 127.0.0.1:11434 (DOD-36), with a bounded retry/backoff
+    # loop (Spec #286, part 1b-iv). Bounded by _OLLAMA_MAX_ATTEMPTS -- never
+    # open-ended -- so a persistently-down Ollama gives up quickly instead of
+    # hanging the 120s analyze cycle.
     llm_text = ""
     finding_error = None
-    try:
-        req = urllib.request.Request(
-            _OLLAMA_CHAT_URL,
-            data=request_body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            response_data = json.loads(resp.read().decode("utf-8"))
-            llm_text = response_data.get("message", {}).get("content", "")
-    except urllib.error.URLError as exc:
-        finding_error = f"Ollama unreachable: {exc}"
-        logger.error("analyze_events: Ollama call failed: %s", exc)
-    except Exception as exc:
-        finding_error = f"Unexpected error: {exc}"
-        logger.error("analyze_events: unexpected error: %s", exc)
+    req = urllib.request.Request(
+        _OLLAMA_CHAT_URL,
+        data=request_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    for attempt in range(1, _OLLAMA_MAX_ATTEMPTS + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                response_data = json.loads(resp.read().decode("utf-8"))
+                llm_text = response_data.get("message", {}).get("content", "")
+            finding_error = None
+            break
+        except urllib.error.URLError as exc:
+            finding_error = f"Ollama unreachable: {exc}"
+            logger.error(
+                "analyze_events: Ollama call failed (attempt %d/%d): %s",
+                attempt, _OLLAMA_MAX_ATTEMPTS, exc,
+            )
+        except Exception as exc:
+            finding_error = f"Unexpected error: {exc}"
+            logger.error(
+                "analyze_events: unexpected error (attempt %d/%d): %s",
+                attempt, _OLLAMA_MAX_ATTEMPTS, exc,
+            )
+
+        if attempt < _OLLAMA_MAX_ATTEMPTS:
+            time.sleep(_OLLAMA_RETRY_BACKOFF_SECONDS)
 
     # Parse the 7 output fields from LLM response
     if llm_text:
@@ -765,7 +808,11 @@ def analyze_events(
         finding_error=finding_error,
     )
 
-    # Return the finding dict (advisory only — no action/execute/remediate keys)
+    # Return the finding dict (advisory only — no action/execute/remediate keys).
+    # finding_error surfaces the Ollama-call outcome (DOD-1-05, Spec #286 part
+    # 1b-i) so callers (daemon._analyze_job) can gate flagged_artifacts / the
+    # watermark on whether this call actually succeeded, instead of silently
+    # treating an errored call as a real finding.
     return {
         "observation": fields["observation"],
         "evidence": fields["evidence"],
@@ -776,6 +823,7 @@ def analyze_events(
         "recommendation": fields["recommendation"],
         "model_tag": model_tag,
         "prompt_template_version": prompt_template_version,
+        "finding_error": finding_error,
     }
 
 

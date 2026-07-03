@@ -492,6 +492,10 @@ def _analyze_job() -> None:
         now_ts = datetime.now(timezone.utc).isoformat()
         analyzed_count = 0
         deduped_count = 0
+        # Spec #286 (1b-iii): tracks whether ANY artifact's analysis errored
+        # this run, so the watermark can be held back rather than advanced
+        # past an event that was never successfully analyzed.
+        any_analysis_errored = False
 
         for artifact in per_artifact:
             key = _artifact_dedup_key(artifact)
@@ -535,6 +539,22 @@ def _analyze_job() -> None:
                 severity_override=severity_override,
             )
 
+            # Resilience gate (Spec #286, 1b-ii): an artifact whose Ollama
+            # call errored (finding_error set, DOD-1-08) must NOT be recorded
+            # in flagged_artifacts -- otherwise it is permanently deduped away
+            # and never retried, the exact defect that poisoned findings
+            # 3881-3888 during the Ollama/GPU outage. It also marks the run
+            # so the watermark is held back below, not just skipped here.
+            finding_error = result.get("finding_error")
+            if finding_error is not None:
+                any_analysis_errored = True
+                logger.warning(
+                    "_analyze_job: artifact analysis errored (key=%s): %s -- "
+                    "not flagging, will retry next cycle",
+                    key, finding_error,
+                )
+                continue
+
             # Record the artifact in flagged_artifacts with the new finding's id
             finding_id_row = arc_conn.execute(
                 "SELECT id FROM findings ORDER BY id DESC LIMIT 1"
@@ -566,7 +586,19 @@ def _analyze_job() -> None:
 
         # Advance watermark past ALL events (not just the sample) — prevents
         # re-analysis on the next run even for un-analyzed artifacts (see docstring).
-        _advance_watermark(max_event_id, len(all_events))
+        # EXCEPT: if any artifact's analysis errored this run (Spec #286,
+        # 1b-iii), hold the watermark where it was so the errored event(s)
+        # are re-fetched and retried on the next 120s cycle instead of being
+        # silently skipped forever (the findings 3881-3888 outage defect).
+        if any_analysis_errored:
+            logger.warning(
+                "_analyze_job: an artifact analysis errored this run — "
+                "holding watermark at %d (not advancing to %d) so the "
+                "errored event(s) are retried next cycle",
+                last_id, max_event_id,
+            )
+        else:
+            _advance_watermark(max_event_id, len(all_events))
 
     except Exception as exc:
         logger.error("_analyze_job: failed: %s", exc)
