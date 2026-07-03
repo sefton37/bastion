@@ -1,0 +1,11 @@
+[Unit]
+Description=Bastion immediate finding-alert emailer
+After=network.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/bastion
+ExecStart=/opt/bastion/.venv/bin/python3 /opt/bastion/notify.py
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=bastion-notify

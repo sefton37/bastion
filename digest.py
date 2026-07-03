@@ -25,6 +25,10 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
+import mailer
+import render_email
+import triage
+
 # ---------------------------------------------------------------------------
 # Paths — env-overridable via BASTION_BASE_DIR (used in tests)
 # ---------------------------------------------------------------------------
@@ -74,6 +78,26 @@ def _set_last_digested_id(bastion_db: Path, finding_id: int) -> None:
     conn.close()
 
 
+def _get_last_notified_id(bastion_db: Path) -> int:
+    """Read last_notified_finding_id from bastion.db settings. Defaults to 0.
+
+    Raw read only -- digest.py does NOT import notify.py (avoids coupling to
+    its symbol names / deploy ordering; Spec #287 defense-in-depth). Used
+    solely to recompute, at digest time, whether a finding already went out
+    via the immediate channel (see the already-flagged recompute in
+    send_digest below).
+    """
+    try:
+        conn = sqlite3.connect(str(bastion_db))
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key='last_notified_finding_id'"
+        ).fetchone()
+        conn.close()
+        return int(row[0]) if row else 0
+    except Exception:
+        return 0
+
+
 def _query_new_findings(archive_db: Path, since_id: int) -> list[dict]:
     """Query net-new findings (id > since_id), deduped by flagged_artifacts.key.
 
@@ -82,7 +106,8 @@ def _query_new_findings(archive_db: Path, since_id: int) -> list[dict]:
     accumulated duplicates.
 
     Returns list of dicts: id, key, observation, severity, matches_baseline,
-    recommendation, created_at.
+    recommendation, created_at, basis. (basis added Spec #287 -- needed to
+    recompute triage.classify_finding_tier at digest time.)
     """
     conn = sqlite3.connect(str(archive_db))
     rows = conn.execute(
@@ -93,7 +118,8 @@ def _query_new_findings(archive_db: Path, since_id: int) -> list[dict]:
                f.severity,
                f.matches_baseline,
                f.recommendation,
-               f.created_at
+               f.created_at,
+               f.basis
         FROM findings f
         JOIN flagged_artifacts fa ON fa.finding_id = f.id
         WHERE f.id > ?
@@ -113,8 +139,33 @@ def _query_new_findings(archive_db: Path, since_id: int) -> list[dict]:
             "matches_baseline": row[4],
             "recommendation": row[5],
             "created_at": row[6],
+            "basis": row[7],
         }
         for row in rows
+    ]
+
+
+def _group_trivy_by_image(findings: list[dict]) -> list[str]:
+    """Collapse many trivy:<image>:<cve> findings for one image into ONE line.
+
+    Trivy is ALWAYS the daily per-image rollup, never per-CVE (Spec #287) --
+    this produces one "N new fixable HIGH/CRITICAL CVEs on <image>" summary
+    line per distinct image. Non-Trivy findings in the input are ignored
+    (the rest of the digest pipeline renders those individually, as before).
+    """
+    by_image: dict[str, int] = {}
+    for f in findings:
+        key = f.get("key") or ""
+        if not key.startswith("trivy:"):
+            continue
+        rest = key[len("trivy:"):]
+        image, _, _cve_id = rest.rpartition(":")
+        image = image or rest
+        by_image[image] = by_image.get(image, 0) + 1
+
+    return [
+        f"{count} new fixable HIGH/CRITICAL CVEs on {image}"
+        for image, count in by_image.items()
     ]
 
 
@@ -213,20 +264,61 @@ def send_digest(
         return
 
     max_id = max(f["id"] for f in findings)
+    # Plain body: UNCHANGED, byte-for-byte the existing _format_digest_body
+    # output (Spec #287 explicit requirement — this remains the MIME
+    # text/plain alternative part exactly as before).
     body = _format_digest_body(findings, since_id)
-    subject = (
-        f"Bastion digest: {len(findings)} new finding(s)"
-        f" [{_severity_summary(findings)}]"
+    subject = mailer.daily_subject(
+        datetime.now(timezone.utc).strftime("%Y-%m-%d"), len(findings)
     )
 
-    # RFC-2822 message with headers followed by blank line then body
-    email_text = (
-        f"To: {RECIPIENT}\n"
-        f"From: {SENDER}\n"
-        f"Subject: {subject}\n"
-        f"Content-Type: text/plain; charset=utf-8\n"
-        f"\n"
-        f"{body}\n"
+    # Recompute each finding's tier against the last_notified_finding_id
+    # watermark AT digest time (Spec #287): a finding that classifies
+    # "immediate" AND has already been swept past by notify.py's watermark
+    # still appears in this rollup, but is annotated "already flagged"
+    # rather than silently duplicated or silently dropped.
+    last_notified = _get_last_notified_id(bdb)
+    already_flagged_ids: set[int] = set()
+    non_trivy: list[dict] = []
+    trivy: list[dict] = []
+    for f in findings:
+        key = f.get("key") or ""
+        if key.startswith("trivy:"):
+            trivy.append(f)
+            continue
+        tier = triage.classify_finding_tier(
+            key,
+            f.get("severity") or "none",
+            f.get("basis") or "OBSERVED",
+            f.get("matches_baseline") or "unknown",
+        )
+        if tier == "immediate" and f["id"] <= last_notified:
+            already_flagged_ids.add(f["id"])
+        non_trivy.append(f)
+
+    # Build the HTML render list: non-Trivy findings individually (annotated
+    # already_flagged where applicable), Trivy findings collapsed to one
+    # summary line per image (DOD-2-10 — never one line per CVE).
+    render_findings: list[dict] = []
+    for f in non_trivy:
+        rf = dict(f)
+        rf["already_flagged"] = f["id"] in already_flagged_ids
+        render_findings.append(rf)
+    for line in _group_trivy_by_image(trivy):
+        render_findings.append(
+            {
+                "key": "trivy:grouped",
+                "id": None,
+                "observation": line,
+                "severity": "high",
+                "matches_baseline": "no",
+                "recommendation": "",
+                "already_flagged": False,
+            }
+        )
+
+    html, _plain_unused = render_email.render_finding_email(
+        render_findings, tier="daily"
     )
 
     if dry_run:
@@ -235,13 +327,26 @@ def send_digest(
         print(f"Subject : {subject}")
         print(f"--- body ({len(findings)} new finding(s) since id={since_id}) ---")
         print(body)
+        for finding_id in sorted(already_flagged_ids):
+            obs = next(
+                (f.get("observation", "") for f in findings if f["id"] == finding_id),
+                "",
+            )
+            print(
+                f"NOTE: finding id={finding_id} already flagged "
+                f"(sent via immediate alert) — {obs}"
+            )
         return
 
-    # Send via loopback postfix relay (Art. X — never direct SMTP)
-    proc = subprocess.run(
-        ["sendmail", "-t"],
-        input=email_text.encode("utf-8"),
-        capture_output=True,
+    # Send via the shared mailer helper (loopback postfix relay, Art. X —
+    # never direct SMTP/HTTP egress).
+    proc = mailer.send_mime_email(
+        to=RECIPIENT,
+        sender=SENDER,
+        subject=subject,
+        plain_body=body,
+        html_body=html,
+        reply_to=mailer.REPLY_TO,
     )
     if proc.returncode != 0:
         msg = proc.stderr.decode("utf-8", errors="replace")
@@ -253,6 +358,8 @@ def send_digest(
         f"Digest sent: {len(findings)} new finding(s) — "
         f"watermark advanced to id={max_id}."
     )
+    for finding_id in sorted(already_flagged_ids):
+        print(f"NOTE: finding id={finding_id} already flagged (sent via immediate alert)")
 
 
 # ---------------------------------------------------------------------------
