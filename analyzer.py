@@ -45,6 +45,18 @@ import provenance
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
+# Spec #307 (trust engine Phase 4: causal enrichment of the residue) —
+# bounding constants for the ai_activity actor-chain query. BOTH caps are
+# hard (Spec #307 "fail-safe / bounded"): _ACTOR_CHAIN_LOOKBACK_ROWS bounds
+# how many preceding ai_activity rows the query even scans (an
+# ORDER BY id DESC LIMIT, so the scan window never grows with table size);
+# _ACTOR_CHAIN_MAX_EVENTS bounds how many (post session-filter) are returned
+# to a caller.
+# ---------------------------------------------------------------------------
+_ACTOR_CHAIN_MAX_EVENTS = 10
+_ACTOR_CHAIN_LOOKBACK_ROWS = 200
+
+# ---------------------------------------------------------------------------
 # Constitution path — source of PRIME DIRECTIVE and system prompt
 # ---------------------------------------------------------------------------
 _CONSTITUTION_PATH = Path(
@@ -291,6 +303,144 @@ def _ai_activity_provenance_suppressed(data: dict, verify_cache: dict | None = N
     return tier in ("sudo_installed", "operator_authorized")
 
 
+# ---------------------------------------------------------------------------
+# Spec #307 (trust engine Phase 4: causal enrichment of the residue).
+#
+# Everything below runs ONLY on the post-suppression residue (what
+# _port_listener_provenance_suppressed / _ai_activity_provenance_suppressed
+# already let through) — it never changes what surfaces, it decorates it.
+# ---------------------------------------------------------------------------
+
+# Tools whose target_value is a filesystem PATH (not a secret-bearing string).
+# A path is safe to show (DOD-32 pins Read passthrough); every other non-Bash
+# tool is redacted, because URLs/queries/mcp-args/subagent-prompts can carry a
+# secret in their raw target (Spec #307 post-audit fix — a WebFetch URL with a
+# ?token= must never reach the enrichment payload or the LLM facts).
+_SAFE_PATH_TOOLS = frozenset(
+    {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit", "Glob", "Grep", "LS"}
+)
+
+
+def _redact_bash_target(tool_name: str, target_value: str, target_type: str | None = None) -> str:
+    """Drop secret-bearing target content before it reaches the enrichment payload.
+
+    Mirrors authtap.py's `_parse_sudo_line` redaction discipline (never raw
+    args/URLs/queries — even though the CURRENT single-artifact rendering shows
+    the full command text for the artifact ITSELF, unchanged/out of scope):
+
+      - Bash (tool_name == "Bash" or target_type == "bash"), command starts
+        with "sudo": keep TWO tokens ("sudo <program>").
+      - Bash, anything else: keep the FIRST whitespace token (the program name).
+      - a filesystem-path tool (target_type == "file_path", or — when no
+        target_type is supplied — tool_name in `_SAFE_PATH_TOOLS`): the
+        `target_value` is a path and is returned UNCHANGED.
+      - any OTHER tool (WebFetch/WebSearch URLs, mcp args, unknown): the raw
+        target may carry a secret (a ?token=, a query string) and is DROPPED
+        ("") — only the tool NAME conveys the causal step.
+
+    Never raises: a non-string/empty target_value resolves to "".
+
+    DOD-32 pins the Bash + Read-path cases exactly.
+    """
+    if tool_name != "Bash" and target_type != "bash":
+        if target_type == "file_path" or (target_type is None and tool_name in _SAFE_PATH_TOOLS):
+            return target_value
+        return ""
+
+    try:
+        tokens = str(target_value).split()
+    except Exception:
+        return ""
+
+    if not tokens:
+        return ""
+
+    if tokens[0] == "sudo" and len(tokens) >= 2:
+        return f"{tokens[0]} {tokens[1]}"
+
+    return tokens[0]
+
+
+def _get_actor_chain(db_path, session_id: str, before_id: int) -> list[dict]:
+    """Bounded, capped query over the `events` table's ai_activity rows for
+    the SHORT preceding sequence of actions by the SAME session — the
+    causal context Spec #307 attaches to an ai_activity residual artifact.
+
+    Returns the parsed `data` JSON blobs (unredacted — redaction is the
+    CALLER's job via `_redact_bash_target`, keeping resolution and
+    safety-filtering as separate steps) for rows that are:
+      - source == 'ai_activity'
+      - strictly BEFORE `before_id` (id < before_id)
+      - the SAME session_id (matched inside the parsed data blob — session_id
+        is not a separate DB column, per ai_collector.py's event shape)
+    in chronological (ascending id) order.
+
+    Bounded two ways (never an unbounded table scan or an unbounded result):
+      - _ACTOR_CHAIN_LOOKBACK_ROWS caps how many preceding ai_activity rows
+        are even fetched (ORDER BY id DESC LIMIT — a fixed scan window
+        regardless of table size).
+      - _ACTOR_CHAIN_MAX_EVENTS caps how many of those (after the
+        session_id filter) are returned.
+
+    NEVER RAISES: any DB/parsing error resolves to [] — this is advisory
+    enrichment, never a gate that can break the pipeline it decorates.
+    """
+    try:
+        conn = sqlite3.connect(str(db_path))
+        rows = conn.execute(
+            "SELECT id, data FROM events WHERE source = 'ai_activity' AND id < ? "
+            "ORDER BY id DESC LIMIT ?",
+            (before_id, _ACTOR_CHAIN_LOOKBACK_ROWS),
+        ).fetchall()
+        conn.close()
+    except Exception as exc:
+        logger.warning("_get_actor_chain: query failed for session_id=%r: %s", session_id, exc)
+        return []
+
+    matched: list[dict] = []
+    for _row_id, data_str in rows:
+        if len(matched) >= _ACTOR_CHAIN_MAX_EVENTS:
+            break
+        try:
+            data = json.loads(data_str)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            continue
+        if not isinstance(data, dict) or data.get("session_id") != session_id:
+            continue
+        matched.append(data)
+
+    matched.reverse()  # rows were fetched newest-first; return chronological
+    return matched
+
+
+def _format_actor_chain(chain: list[dict]) -> str:
+    """Render a `_get_actor_chain` result as a short, human-readable, Bash-
+    arg-redacted string for the LLM prompt (Spec #307)."""
+    if not chain:
+        return "(no preceding same-session actions)"
+    parts = []
+    for entry in chain:
+        tool_name = entry.get("tool_name", "unknown")
+        target = _redact_bash_target(
+            tool_name, entry.get("target_value", ""), entry.get("target_type")
+        )
+        parts.append(f"{tool_name}:{target}" if target else tool_name)
+    return " -> ".join(parts)
+
+
+def _format_process_lineage(lineage) -> str:
+    """Render a `provenance.port_listener_lineage` result as a short,
+    human-readable string for the LLM prompt (Spec #307)."""
+    if isinstance(lineage, dict):
+        if not lineage.get("available"):
+            return f"(unavailable: {lineage.get('note', 'no own-UID listener resolved')})"
+        return (
+            f"exe={lineage.get('exe')} ppid={lineage.get('ppid')} "
+            f"parent_exe={lineage.get('parent_exe')} cwd={lineage.get('cwd')}"
+        )
+    return str(lineage)
+
+
 def build_analyze_payload(events: list[dict]) -> list[dict]:
     """Filter raw DB events to only salient signals for LLM analysis.
 
@@ -364,6 +514,37 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                 and entry.get("status") not in ("expected", "baseline_ok")
                 and not _port_listener_provenance_suppressed(entry, _docker_snapshot())
             ]
+            # Spec #307 (trust engine Phase 4) — causal enrichment of the
+            # RESIDUE only: `flagged` already excludes anything the Phase 1-3
+            # suppression gate authorized, so every entry enriched here is
+            # exactly the artifact that will surface. Each enrichment call is
+            # independently try/except'd (DOD-21 fail-safe) — an enrichment
+            # error never drops the underlying finding, it just leaves that
+            # one piece of context unavailable.
+            for entry in flagged:
+                try:
+                    explained = provenance.explain_provenance(
+                        port=entry.get("port"),
+                        proto=entry.get("proto") or "tcp",
+                        bind_ip=entry.get("ip"),
+                        docker_snapshot=_docker_snapshot(),
+                    )
+                    entry["provenance_reason"] = explained.get("reason", "")
+                except Exception as exc:
+                    logger.warning(
+                        "build_analyze_payload: explain_provenance enrichment failed "
+                        "for port entry %r: %s", entry, exc,
+                    )
+                try:
+                    lineage = provenance.port_listener_lineage(
+                        entry.get("port"), proto=entry.get("proto") or "tcp",
+                    )
+                    entry["process_lineage"] = lineage
+                except Exception as exc:
+                    logger.warning(
+                        "build_analyze_payload: port_listener_lineage enrichment failed "
+                        "for port entry %r: %s", entry, exc,
+                    )
             if flagged:
                 salient.append({"source": source, "diff": flagged})
 
@@ -378,6 +559,41 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                 )
                 and not _ai_activity_provenance_suppressed(data, verify_cache=_verify_cache)
             ):
+                # Spec #307 — causal enrichment of the ai_activity RESIDUE
+                # (this branch only runs for a KEPT, non-suppressed artifact).
+                # Each enrichment call is independently try/except'd
+                # (DOD-21 fail-safe): an enrichment error never drops the
+                # underlying finding.
+                try:
+                    target_type = data.get("target_type")
+                    artifact_path = (
+                        data.get("target_value") if target_type == "file_path"
+                        else data.get("cwd")
+                    )
+                    if artifact_path:
+                        explained = provenance.explain_provenance(
+                            path=artifact_path, verify_cache=_verify_cache,
+                        )
+                        data["provenance_reason"] = explained.get("reason", "")
+                except Exception as exc:
+                    logger.warning(
+                        "build_analyze_payload: explain_provenance enrichment failed "
+                        "for ai_activity artifact: %s", exc,
+                    )
+                try:
+                    session_id = data.get("session_id")
+                    event_id = event.get("id")
+                    if session_id and event_id is not None:
+                        import db as _db  # local import: current BASTION_DB (DOD-40-style reuse)
+                        chain = _get_actor_chain(
+                            db_path=_db.BASTION_DB, session_id=session_id, before_id=event_id,
+                        )
+                        data["actor_chain"] = _format_actor_chain(chain)
+                except Exception as exc:
+                    logger.warning(
+                        "build_analyze_payload: actor-chain enrichment failed "
+                        "for ai_activity artifact: %s", exc,
+                    )
                 salient.append(data)
 
         elif source == "trivy":
@@ -638,6 +854,15 @@ def _render_events_for_prompt(events: list[dict]) -> str:
                     f" (exposure: {exposure})"
                     f" — not in the expected service registry."
                 )
+                # Spec #307 (trust engine Phase 4) — causal enrichment of the
+                # residue: render provenance_reason / process_lineage when
+                # build_analyze_payload attached them (post-suppression only).
+                provenance_reason = entry.get("provenance_reason")
+                if provenance_reason:
+                    lines.append(f"  provenance: {provenance_reason}")
+                process_lineage = entry.get("process_lineage")
+                if process_lineage:
+                    lines.append(f"  process lineage: {_format_process_lineage(process_lineage)}")
 
         elif source in ("ai_activity", "ai_activity_rt") or (
             not source and "tool_name" in event
@@ -667,6 +892,15 @@ def _render_events_for_prompt(events: list[dict]) -> str:
             lines.append(
                 f"- AI ACTIVITY [{flags_str}]: tool '{tool_name}' -> {target_value}"
             )
+            # Spec #307 (trust engine Phase 4) — causal enrichment of the
+            # residue: render provenance_reason / actor_chain when
+            # build_analyze_payload attached them (post-suppression only).
+            provenance_reason = data.get("provenance_reason")
+            if provenance_reason:
+                lines.append(f"  provenance: {provenance_reason}")
+            actor_chain = data.get("actor_chain")
+            if actor_chain:
+                lines.append(f"  preceding same-session actions: {actor_chain}")
 
         elif source == "trivy" or "cve_id" in event:
             # Trivy CVE finding: render as a concrete "FIXABLE CVE" fact line

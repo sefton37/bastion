@@ -23,6 +23,7 @@ PRIME DIRECTIVE: observe, report, advise — never act.
 
 import ast
 import json
+import sqlite3
 import subprocess
 import sys
 import unittest.mock
@@ -1918,4 +1919,444 @@ def test_build_analyze_payload_caches_dpkg_verify_per_package_per_invocation():
         f"build_analyze_payload invocation; expected EXACTLY 1 "
         f"(per-invocation caching keyed by package name — Spec #306 "
         f"verify_cache)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #307 (trust engine Phase 4: causal enrichment of the residue) — NEW
+# tests for `_get_actor_chain`, `_redact_bash_target`, the bounding constants
+# `_ACTOR_CHAIN_MAX_EVENTS` / `_ACTOR_CHAIN_LOOKBACK_ROWS`, and the
+# analyzer-side `provenance_reason` / `actor_chain` / `process_lineage`
+# enrichment wiring in `build_analyze_payload` / `_render_events_for_prompt`.
+#
+# DoD coverage:
+#   test_actor_chain_redacts_bash_args                            -> DOD-19/32 (no-secret composition)
+#   test_enrichment_failure_does_not_drop_residual_artifact       -> DOD-21 (fail-safe)
+#   test_actor_chain_capped_at_max_events                         -> DOD-17 (bounded)
+#   test_get_actor_chain_retrieves_same_session_preceding_events  -> DOD-3/23
+#   test_render_events_for_prompt_includes_provenance_reason      -> DOD-9/10/11/12/28
+#   test_render_events_for_prompt_includes_actor_chain            -> DOD-15/16/29
+#   test_render_events_for_prompt_includes_process_lineage        -> DOD-13/14/30
+#   test_enrichment_only_runs_on_residue_not_suppressed_artifacts -> DOD-31 (HARD composition pin)
+#
+# All 8 tests MUST FAIL before analyzer.py implements `_get_actor_chain`,
+# `_redact_bash_target`, the two bounding constants, and the
+# provenance_reason/actor_chain/process_lineage enrichment wiring — either an
+# AttributeError (the new symbol is absent) or an AssertionError (enrichment
+# not yet attached/rendered), never a typo/import error.
+#
+# API CONTRACT this test file establishes (TDD: tests define the interface
+# the implementer builds against — these signatures are NOT pinned by any
+# spec grounding table entry, only the symbol NAMES are):
+#
+#   def _get_actor_chain(db_path, session_id: str, before_id: int) -> list[dict]
+#       Bounded, capped query over the `events` table (source='ai_activity'):
+#       same session_id, id < before_id, chronological (ascending id) order,
+#       returns a list of the PARSED `data` JSON blobs (unredacted — redaction
+#       is applied by the caller via `_redact_bash_target`, mirroring how the
+#       existing evidence-grounding blocks in analyze_events keep resolution
+#       and safety-filtering as separate steps).
+#
+#   def _redact_bash_target(tool_name: str, target_value: str) -> str
+#       For tool_name == 'Bash': returns the program token(s) only (mirrors
+#       authtap.py's `_parse_sudo_line` exe-path-only redaction discipline) —
+#       'sudo <program>' keeps two tokens (the sudo wrapper is not itself the
+#       program), anything else keeps only the first whitespace token. For
+#       any other tool_name: target_value is returned UNCHANGED (Read/Write/
+#       Edit targets are already just a path, nothing to redact).
+# ---------------------------------------------------------------------------
+
+def _seed_ai_activity_event(
+    db_path, session_id: str, tool_name: str = "Read",
+    target_value: str = "/tmp/example", **extra_fields,
+) -> int:
+    """Insert one ai_activity event row directly via SQL into an isolated
+    bastion.db (built by the `tmp_bastion_db` fixture), mirroring the real
+    ai_collector.py event shape — `session_id` lives INSIDE the JSON `data`
+    blob (per `ai_collector._parse_tool_use_record`), not a separate column.
+
+    Returns the inserted row's `id` (the events table's AUTOINCREMENT
+    primary key) for use as an anchor/`before_id` in the actor-chain tests.
+    """
+    data = {
+        "tool_name": tool_name,
+        "target_type": "bash" if tool_name == "Bash" else "file_path",
+        "target_value": target_value,
+        "cwd": "/tmp",
+        "session_id": session_id,
+        "cloud_mcp_egress": 0,
+        "secrets_path": 0,
+        "subagent_spawn": 0,
+        "network_command": 0,
+    }
+    data.update(extra_fields)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO events(source, event_type, data) VALUES (?, ?, ?)",
+        ("ai_activity", "tool_use", json.dumps(data)),
+    )
+    conn.commit()
+    row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    conn.close()
+    return row_id
+
+
+def test_actor_chain_redacts_bash_args(tmp_bastion_db):
+    """The actor_chain built by `_get_actor_chain`, once each entry's Bash
+    command is passed through `_redact_bash_target`, surfaces the program
+    token only — the raw command arguments (here a fake secret token
+    'secret=1', proving it's dropped rather than merely truncated) never
+    appear. Mirrors authtap.py's sudo_command redaction discipline
+    (executable token(s) only, arguments dropped).
+
+    DoD trace: Spec #307 §3 "No secrets in the enrichment" (DOD-3, DOD-19,
+    DOD-32). Fails pre-implementation: AttributeError — analyzer.py has no
+    `_get_actor_chain` yet.
+    """
+    analyzer = _import_analyzer()
+    session_id = "sess-redact-test"
+
+    _seed_ai_activity_event(
+        tmp_bastion_db, session_id, tool_name="Bash",
+        target_value="curl -sf http://internal/health --data secret=1",
+    )
+    anchor_id = _seed_ai_activity_event(
+        tmp_bastion_db, session_id, tool_name="Bash",
+        target_value="python3 -m http.server 8000",
+    )
+
+    chain = analyzer._get_actor_chain(
+        db_path=tmp_bastion_db, session_id=session_id, before_id=anchor_id,
+    )
+    assert len(chain) >= 1, (
+        f"expected at least the one seeded preceding same-session event; got {chain!r}"
+    )
+
+    redacted = [
+        analyzer._redact_bash_target(entry.get("tool_name", ""), entry.get("target_value", ""))
+        for entry in chain
+    ]
+    assert not any("secret=1" in r for r in redacted), (
+        f"redacted actor_chain still leaks the raw secret argument 'secret=1': {redacted!r}"
+    )
+    assert any(r == "curl" for r in redacted), (
+        f"redacted actor_chain dropped the program token 'curl' entirely — expected "
+        f"it PRESERVED (args-only redaction, not whole-entry suppression): {redacted!r}"
+    )
+
+
+def test_actor_chain_redacts_non_bash_tool_targets():
+    """A preceding WebFetch/WebSearch action's raw URL/query can carry a secret
+    (a ?token=, an API key pasted into a query). The actor_chain must NOT leak
+    it — only filesystem PATHS (Read/Write/Edit) pass through; every other
+    non-Bash target is dropped to the tool name only. Spec #307 post-audit fix:
+    a Bash-only redaction let a WebFetch token reach the LLM-facing facts.
+    """
+    analyzer = _import_analyzer()
+    chain = [
+        {"tool_name": "WebFetch", "target_type": "url",
+         "target_value": "https://api.example.com/data?token=SECRET_ZZZ"},
+        {"tool_name": "WebSearch", "target_type": "url",
+         "target_value": "how to rotate SECRET_ZZZ safely"},
+        {"tool_name": "Read", "target_type": "file_path",
+         "target_value": "/home/user/.config/thing"},
+        {"tool_name": "Bash", "target_type": "bash",
+         "target_value": "curl -sf http://h/x --data k=SECRET_ZZZ"},
+    ]
+    rendered = analyzer._format_actor_chain(chain)
+    assert "SECRET_ZZZ" not in rendered, (
+        f"actor_chain leaked a secret from a non-Bash target: {rendered!r}"
+    )
+    # the causal SEQUENCE is still conveyed, and a real file path still shows
+    assert "WebFetch" in rendered and "WebSearch" in rendered and "Bash" in rendered
+    assert "/home/user/.config/thing" in rendered
+    # direct: a risky non-Bash target is dropped; a real path survives; a Bash
+    # program token survives without its args
+    assert analyzer._redact_bash_target("WebFetch", "https://x?token=SECRET_ZZZ", "url") == ""
+    assert analyzer._redact_bash_target(
+        "Read", "/home/user/.config/thing", "file_path"
+    ) == "/home/user/.config/thing"
+    assert "SECRET_ZZZ" not in analyzer._redact_bash_target(
+        "Bash", "curl --data k=SECRET_ZZZ", "bash"
+    )
+
+
+def test_enrichment_failure_does_not_drop_residual_artifact():
+    """FAIL-SAFE: if the new enrichment machinery (`explain_provenance`,
+    `port_listener_lineage`, `_get_actor_chain`) raises for any reason, the
+    residual (non-suppressed) artifact must STILL appear in the
+    build_analyze_payload result — enrichment is advisory decoration, never
+    a gate that can drop a finding, and build_analyze_payload itself must
+    never raise.
+
+    DoD trace: Spec #307 §3 "Fail-safe / bounded" (DOD-21). Fails
+    pre-implementation: AttributeError — analyzer.provenance has no
+    `explain_provenance` yet.
+    """
+    analyzer = _import_analyzer()
+    port_event = {
+        'source': 'port_map_collector',
+        'data': json.dumps({'diff': [
+            {'ip': '100.64.0.80', 'port': 7777, 'proto': 'tcp',
+             'status': 'unexpected', 'exposure': 'tailnet'},
+        ]}),
+    }
+    ai_event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Bash', 'target_type': 'bash',
+            'target_value': 'python3 -m http.server 8000',
+            'cwd': '/tmp/scratch-enrichment-fail',
+            'cloud_mcp_egress': 0, 'secrets_path': 0, 'subagent_spawn': 0,
+            'network_command': 1,
+        }),
+    }
+    fake_resolve = lambda *a, **kw: "none"  # residue — never suppressed
+
+    def _raise(*args, **kwargs):
+        raise RuntimeError("simulated enrichment crash")
+
+    with _patch_resolve_provenance(analyzer, fake_resolve), \
+         unittest.mock.patch.object(
+             analyzer.provenance, "explain_provenance", side_effect=_raise), \
+         unittest.mock.patch.object(
+             analyzer.provenance, "port_listener_lineage", side_effect=_raise), \
+         unittest.mock.patch.object(
+             analyzer, "_get_actor_chain", side_effect=_raise):
+        result = analyzer.build_analyze_payload([port_event, ai_event])  # must not raise
+
+    assert any('7777' in str(e) for e in result), (
+        f"port artifact dropped when enrichment raised; expected it to STILL "
+        f"surface (fail-safe). result={result!r}"
+    )
+    assert any('http.server' in str(e) for e in result), (
+        f"ai_activity artifact dropped when enrichment raised; expected it to "
+        f"STILL surface (fail-safe). result={result!r}"
+    )
+
+
+def test_actor_chain_capped_at_max_events(tmp_bastion_db):
+    """A session with far MORE preceding same-session events than
+    `_ACTOR_CHAIN_MAX_EVENTS` still returns a chain no longer than the cap —
+    the bounded-lookback constraint (Spec #307 hard cap) must be enforced by
+    the query itself, not left to the caller to truncate.
+
+    DoD trace: DOD-17 (behavior, bounded). Fails pre-implementation:
+    AttributeError — analyzer.py has no `_ACTOR_CHAIN_MAX_EVENTS` yet.
+    """
+    analyzer = _import_analyzer()
+    session_id = "sess-cap-test"
+
+    n_seeded = analyzer._ACTOR_CHAIN_MAX_EVENTS + 10
+    for i in range(n_seeded):
+        _seed_ai_activity_event(
+            tmp_bastion_db, session_id, tool_name="Read", target_value=f"/tmp/file{i}",
+        )
+    anchor_id = _seed_ai_activity_event(
+        tmp_bastion_db, session_id, tool_name="Bash",
+        target_value="python3 -m http.server 8000",
+    )
+
+    chain = analyzer._get_actor_chain(
+        db_path=tmp_bastion_db, session_id=session_id, before_id=anchor_id,
+    )
+
+    assert len(chain) <= analyzer._ACTOR_CHAIN_MAX_EVENTS, (
+        f"actor chain length {len(chain)} exceeds the cap "
+        f"_ACTOR_CHAIN_MAX_EVENTS={analyzer._ACTOR_CHAIN_MAX_EVENTS}; seeded "
+        f"{n_seeded} preceding same-session events — the query must be HARD-capped."
+    )
+
+
+def test_get_actor_chain_retrieves_same_session_preceding_events(tmp_bastion_db):
+    """`_get_actor_chain` returns ONLY the same-session, STRICTLY-preceding
+    (by row id) events, in chronological (ascending id) order — never a
+    different session's event, and never an event AFTER the anchor.
+
+    DoD trace: DOD-3, DOD-23. Fails pre-implementation: AttributeError —
+    analyzer.py has no `_get_actor_chain` yet.
+    """
+    analyzer = _import_analyzer()
+    session_a = "session-A"
+    session_b = "session-B"
+
+    _seed_ai_activity_event(
+        tmp_bastion_db, session_a, tool_name="Read", target_value="/tmp/before1",
+    )
+    _seed_ai_activity_event(
+        tmp_bastion_db, session_a, tool_name="Write", target_value="/tmp/before2",
+    )
+
+    # A DIFFERENT session's event, interleaved — must NEVER appear in
+    # session_a's chain.
+    _seed_ai_activity_event(
+        tmp_bastion_db, session_b, tool_name="Bash",
+        target_value="curl http://other-session-must-not-leak",
+    )
+
+    anchor_id = _seed_ai_activity_event(
+        tmp_bastion_db, session_a, tool_name="Bash",
+        target_value="python3 -m http.server 8000",
+    )
+
+    # A same-session event AFTER the anchor — must NOT be included (strictly
+    # preceding only).
+    _seed_ai_activity_event(
+        tmp_bastion_db, session_a, tool_name="Read", target_value="/tmp/after1",
+    )
+
+    chain = analyzer._get_actor_chain(
+        db_path=tmp_bastion_db, session_id=session_a, before_id=anchor_id,
+    )
+
+    chain_targets = [c.get("target_value") for c in chain]
+    assert chain_targets == ["/tmp/before1", "/tmp/before2"], (
+        f"actor chain {chain_targets!r} did not return exactly the two "
+        f"SAME-session, STRICTLY-preceding events in chronological order "
+        f"(expected ['/tmp/before1', '/tmp/before2'])."
+    )
+    assert not any("other-session-must-not-leak" in str(c) for c in chain), (
+        f"actor chain leaked a DIFFERENT session's event: {chain!r}"
+    )
+    assert not any("after1" in str(c) for c in chain), (
+        f"actor chain included an event AFTER the anchor row id: {chain!r}"
+    )
+
+
+def test_render_events_for_prompt_includes_provenance_reason():
+    """A residual artifact carrying a `provenance_reason` value (attached by
+    the Phase 4 enrichment) has that value literally present in the
+    rendered LLM facts string — proving it's REAL rendering wiring, not
+    just an existence grep. Covers BOTH pillars (port entry-level,
+    ai_activity data-level) in one test, per Spec #307's "both pillars" note.
+
+    DoD trace: DOD-9, DOD-10, DOD-11, DOD-12, DOD-28. Fails
+    pre-implementation: AssertionError — neither sentinel is rendered yet
+    (the current _render_events_for_prompt never reads 'provenance_reason').
+    """
+    analyzer = _import_analyzer()
+    port_sentinel = "PROVENANCE_REASON_SENTINEL_PORT_no_dpkg_no_repo_root_no_trust_event"
+    ai_sentinel = "PROVENANCE_REASON_SENTINEL_AI_no_operator_repo_root_match"
+
+    port_event = {
+        'source': 'port_map_collector',
+        'diff': [
+            {'ip': '100.64.0.90', 'port': 6543, 'proto': 'tcp', 'status': 'unexpected',
+             'exposure': 'tailnet', 'provenance_reason': port_sentinel},
+        ],
+    }
+    ai_event = {
+        'tool_name': 'Bash',
+        'target_value': 'python3 -m http.server 8000',
+        'cloud_mcp_egress': 0, 'secrets_path': 0, 'subagent_spawn': 0, 'network_command': 1,
+        'provenance_reason': ai_sentinel,
+    }
+
+    rendered = analyzer._render_events_for_prompt([port_event, ai_event])
+
+    assert port_sentinel in rendered, (
+        f"port-pillar provenance_reason sentinel not present in rendered facts. "
+        f"rendered={rendered!r}"
+    )
+    assert ai_sentinel in rendered, (
+        f"ai_activity-pillar provenance_reason sentinel not present in rendered "
+        f"facts. rendered={rendered!r}"
+    )
+
+
+def test_render_events_for_prompt_includes_actor_chain():
+    """A residual ai_activity artifact carrying an `actor_chain` value (the
+    short preceding same-session action sequence, Phase 4 enrichment) has
+    that value literally present in the rendered LLM facts string.
+
+    DoD trace: DOD-15, DOD-16, DOD-29. Fails pre-implementation:
+    AssertionError — the sentinel is not rendered yet (the current
+    _render_events_for_prompt never reads 'actor_chain').
+    """
+    analyzer = _import_analyzer()
+    sentinel = "ACTOR_CHAIN_SENTINEL_preceding_Read_config_yaml_then_Bash_ls"
+    ai_event = {
+        'tool_name': 'Bash',
+        'target_value': 'python3 -m http.server 8000',
+        'cloud_mcp_egress': 0, 'secrets_path': 0, 'subagent_spawn': 0, 'network_command': 1,
+        'actor_chain': sentinel,
+    }
+    rendered = analyzer._render_events_for_prompt([ai_event])
+    assert sentinel in rendered, (
+        f"actor_chain sentinel not present in rendered facts. rendered={rendered!r}"
+    )
+
+
+def test_render_events_for_prompt_includes_process_lineage():
+    """A residual port artifact carrying a `process_lineage` value (the
+    listener's exe/ppid/cwd, Phase 4 enrichment) has that value literally
+    present in the rendered LLM facts string.
+
+    DoD trace: DOD-13, DOD-14, DOD-30. Fails pre-implementation:
+    AssertionError — the sentinel is not rendered yet (the current
+    _render_events_for_prompt never reads 'process_lineage').
+    """
+    analyzer = _import_analyzer()
+    sentinel = "PROCESS_LINEAGE_SENTINEL_exe_usr_bin_python3_ppid_1_cwd_tmp"
+    port_event = {
+        'source': 'port_map_collector',
+        'diff': [
+            {'ip': '100.64.0.91', 'port': 6544, 'proto': 'tcp', 'status': 'unexpected',
+             'exposure': 'tailnet', 'process_lineage': sentinel},
+        ],
+    }
+    rendered = analyzer._render_events_for_prompt([port_event])
+    assert sentinel in rendered, (
+        f"process_lineage sentinel not present in rendered facts. rendered={rendered!r}"
+    )
+
+
+def test_enrichment_only_runs_on_residue_not_suppressed_artifacts():
+    """HARD composition pin: enrichment (`explain_provenance`) must run
+    ZERO times for a SUPPRESSED artifact and EXACTLY ONCE for a KEPT
+    (residual) artifact in the same build_analyze_payload invocation —
+    enrichment decorates the residue, it never runs on what the Phase 1-3
+    suppression gate already dropped.
+
+    Uses `_patch_resolve_provenance` so one port artifact resolves
+    'operator_authorized' (suppressed) and a second resolves 'none' (kept).
+
+    DoD trace: DOD-31 (HARD-required composition pin). Fails
+    pre-implementation: AttributeError — analyzer.provenance has no
+    `explain_provenance` yet.
+    """
+    analyzer = _import_analyzer()
+    suppressed_port = 8642
+    kept_port = 9999
+
+    def fake_resolve(*args, **kwargs):
+        return "operator_authorized" if kwargs.get("port") == suppressed_port else "none"
+
+    events = [{
+        'source': 'port_map_collector',
+        'data': json.dumps({'diff': [
+            {'ip': '100.64.0.92', 'port': suppressed_port, 'proto': 'tcp',
+             'status': 'unexpected', 'exposure': 'tailnet'},
+            {'ip': '100.64.0.93', 'port': kept_port, 'proto': 'tcp',
+             'status': 'unexpected', 'exposure': 'tailnet'},
+        ]}),
+    }]
+
+    call_count = [0]
+
+    def _counting_explain(*args, **kwargs):
+        call_count[0] += 1
+        return {"tier": "none", "reason": "test-reason"}
+
+    with _patch_resolve_provenance(analyzer, fake_resolve), \
+         unittest.mock.patch.object(
+             analyzer.provenance, "explain_provenance", side_effect=_counting_explain):
+        result = analyzer.build_analyze_payload(events)
+
+    assert call_count[0] == 1, (
+        f"explain_provenance was called {call_count[0]} times; expected EXACTLY "
+        f"1 (zero for the suppressed authorized port {suppressed_port}, exactly "
+        f"one for the kept no-provenance port {kept_port}). Enrichment must run "
+        f"ONLY on post-suppression residue, never on suppressed artifacts. "
+        f"result={result!r}"
     )

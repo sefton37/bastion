@@ -414,7 +414,20 @@ def _trust_event_matches(kind: str, subject: str) -> bool:
     return any(_trust_event_is_fresh(row[0], max_age_days) for row in rows)
 
 
-def _resolve_path_provenance(path: str, verify_cache: dict | None = None) -> str:
+def _resolve_path_provenance(
+    path: str, verify_cache: dict | None = None, reasons: list[str] | None = None,
+) -> str:
+    """Resolve the path axis. `reasons`, if provided (Spec #307, trust engine
+    Phase 4), is appended-to in place with a human-readable note for each
+    axis checked, so `explain_provenance` can build a WHY string out of the
+    SAME resolution path `resolve_provenance` uses — never a second,
+    divergent implementation. `reasons=None` (the default) costs nothing and
+    changes no existing behavior (DOD-5).
+    """
+    def _note(msg: str) -> None:
+        if reasons is not None:
+            reasons.append(msg)
+
     owned = False
     package: str | None = None
     try:
@@ -423,48 +436,74 @@ def _resolve_path_provenance(path: str, verify_cache: dict | None = None) -> str
         logger.warning("_resolve_path_provenance: dpkg check failed: %s", exc)
 
     if owned:
+        _note(f"dpkg ownership: owned by package {package or 'unknown'!r}")
         # Spec #306 integrity re-check: a dpkg-owned file whose content no
         # longer matches its package has lost its trust and must surface —
         # fail-safe (never fabricate the alarm) is the default in
         # _path_integrity_broken itself.
         try:
             if _path_integrity_broken(path, package, verify_cache):
+                _note(
+                    "dpkg --verify: real md5 mismatch for this exact path "
+                    "(non-conffile) — tamper/implant signal"
+                )
                 return "integrity_broken"
         except Exception as exc:
             logger.warning("_resolve_path_provenance: integrity check failed: %s", exc)
+        _note(
+            "dpkg --verify: no definite md5 mismatch for this exact path "
+            "(clean, or check inconclusive) — sudo_installed stands"
+        )
         return "sudo_installed"
+
+    _note("dpkg ownership: not owned by any installed package")
 
     try:
         roots = _get_operator_repo_roots()
         if _path_in_operator_roots(path, roots):
+            _note("operator_repo_roots: path is contained inside a configured operator repo root")
             return "operator_authorized"
+        _note("operator_repo_roots: not contained inside any configured operator repo root")
     except Exception as exc:
         logger.warning("_resolve_path_provenance: repo-root check failed: %s", exc)
+        _note("operator_repo_roots: check failed, treated as not contained")
 
     # Spec #305 trust-event corroboration: a path that EXACTLY matches a
     # sudo_command trust_events subject is operator_authorized — a SEPARATE
     # authorization source from dpkg/repo-root, not a repackaging of either.
     try:
         if _trust_event_matches("sudo_command", path):
+            _note("trust_events(sudo_command): an exact, fresh authorization event matches this path")
             return "operator_authorized"
+        _note("trust_events(sudo_command): no exact, fresh authorization event matches this path")
     except Exception as exc:
         logger.warning("_resolve_path_provenance: trust-event check failed: %s", exc)
+        _note("trust_events(sudo_command): check failed, treated as no match")
 
     return "none"
 
 
-def _resolve_package_provenance(package: str) -> str:
+def _resolve_package_provenance(package: str, reasons: list[str] | None = None) -> str:
     """Spec #305 (Phase 2) — new, additive axis: a package name that EXACTLY
     matches a dpkg_install trust_events subject is operator_authorized. This
     is NOT a repurposing of the path axis — a package name is not a path,
     and dpkg -S already unconditionally authorizes any dpkg-owned PATH
     regardless of trust_events. Never raises.
+
+    `reasons` (Spec #307): optional out-param, see `_resolve_path_provenance`.
     """
+    def _note(msg: str) -> None:
+        if reasons is not None:
+            reasons.append(msg)
+
     try:
         if _trust_event_matches("dpkg_install", package):
+            _note(f"trust_events(dpkg_install): an exact, fresh authorization event matches package {package!r}")
             return "operator_authorized"
+        _note(f"trust_events(dpkg_install): no exact, fresh authorization event matches package {package!r}")
     except Exception as exc:
         logger.warning("_resolve_package_provenance: trust-event check failed: %s", exc)
+        _note("trust_events(dpkg_install): check failed, treated as no match")
     return "none"
 
 
@@ -499,7 +538,12 @@ def _systemd_fragment_path(unit: str, user: bool) -> str | None:
     return None
 
 
-def _resolve_systemd_provenance(unit: str) -> str:
+def _resolve_systemd_provenance(unit: str, reasons: list[str] | None = None) -> str:
+    """`reasons` (Spec #307): optional out-param, see `_resolve_path_provenance`."""
+    def _note(msg: str) -> None:
+        if reasons is not None:
+            reasons.append(msg)
+
     try:
         system_fragment = _systemd_fragment_path(unit, user=False)
     except Exception as exc:
@@ -510,9 +554,11 @@ def _resolve_systemd_provenance(unit: str) -> str:
         try:
             frag = Path(system_fragment).resolve()
             if frag == _SYSTEM_UNIT_DIR or _SYSTEM_UNIT_DIR in frag.parents:
+                _note(f"systemd unit {unit!r}: FragmentPath {system_fragment!r} is under /etc/systemd")
                 return "sudo_installed"
         except Exception as exc:
             logger.warning("_resolve_systemd_provenance: system path check failed: %s", exc)
+    _note(f"systemd unit {unit!r}: no system FragmentPath under /etc/systemd")
 
     try:
         user_fragment = _systemd_fragment_path(unit, user=True)
@@ -525,9 +571,11 @@ def _resolve_systemd_provenance(unit: str) -> str:
             frag = Path(user_fragment).resolve()
             user_unit_dir = _USER_UNIT_DIR.resolve()
             if frag == user_unit_dir or user_unit_dir in frag.parents:
+                _note(f"systemd unit {unit!r}: FragmentPath {user_fragment!r} is under ~/.config/systemd/user")
                 return "operator_authorized"
         except Exception as exc:
             logger.warning("_resolve_systemd_provenance: user path check failed: %s", exc)
+    _note(f"systemd unit {unit!r}: no user FragmentPath under ~/.config/systemd/user")
 
     return "none"
 
@@ -685,13 +733,22 @@ def _get_docker_snapshot() -> list[dict]:
 def _resolve_port_provenance(
     port, proto: str = "tcp", bind_ip: str | None = None,
     docker_snapshot: list[dict] | None = None,
+    reasons: list[str] | None = None,
 ) -> str:
+    """`reasons` (Spec #307): optional out-param, see `_resolve_path_provenance`."""
+    def _note(msg: str) -> None:
+        if reasons is not None:
+            reasons.append(msg)
+
     try:
         snapshot = docker_snapshot if docker_snapshot is not None else _get_docker_snapshot()
         if _docker_published_match(port, proto, snapshot):
+            _note(f"docker-published ports: {proto}/{port} matches a docker-published port")
             return "operator_authorized"
+        _note(f"docker-published ports: {proto}/{port} not found in the docker-published snapshot")
     except Exception as exc:
         logger.warning("_resolve_port_provenance: docker-published check failed: %s", exc)
+        _note("docker-published ports: check failed, treated as no match")
 
     # Spec #305 own-UID narrowing: own-UID ownership ALONE is no longer
     # sufficient for operator_authorized — the listener's PID must ALSO
@@ -699,10 +756,16 @@ def _resolve_port_provenance(
     # docstring for the security rationale this behavior change closes).
     try:
         pid = _own_uid_listener_pid(port, proto)
-        if pid is not None and _own_uid_secondary_identity(pid):
-            return "operator_authorized"
+        if pid is not None:
+            if _own_uid_secondary_identity(pid):
+                _note(f"own-UID listener: pid {pid} resolves a secondary identity (dpkg/repo-root/trust-event)")
+                return "operator_authorized"
+            _note(f"own-UID listener: pid {pid} found, but resolves NO secondary identity")
+        else:
+            _note("own-UID listener: no own-UID listening process resolved for this port/proto")
     except Exception as exc:
         logger.warning("_resolve_port_provenance: own-UID check failed: %s", exc)
+        _note("own-UID listener: check failed, treated as no match")
 
     return "none"
 
@@ -783,3 +846,137 @@ def resolve_provenance(
     except Exception as exc:  # belt-and-suspenders — this function must NEVER raise.
         logger.warning("resolve_provenance: unexpected error, returning 'none': %s", exc)
         return "none"
+
+
+# ---------------------------------------------------------------------------
+# Spec #307 (trust engine Phase 4: causal enrichment of the residue).
+#
+# explain_provenance reuses the SAME internal resolvers `resolve_provenance`
+# calls — it is NOT a second, divergent resolution implementation — via the
+# `reasons` out-param each `_resolve_*` function above now accepts
+# (default None, zero behavior change for every existing caller including
+# `resolve_provenance` itself — DOD-5 pins `resolve_provenance`'s signature
+# byte-identical).
+# ---------------------------------------------------------------------------
+
+def explain_provenance(
+    path: str | None = None,
+    port=None,
+    proto: str = "tcp",
+    bind_ip: str | None = None,
+    systemd_unit: str | None = None,
+    docker_snapshot: list[dict] | None = None,
+    package: str | None = None,
+    verify_cache: dict | None = None,
+) -> dict:
+    """Resolve an artifact's provenance tier AND why it resolved that way.
+
+    Same argument shape as `resolve_provenance` (this function reuses the
+    identical internal resolvers, collecting the axis-by-axis notes each one
+    appends via its `reasons` out-param) — never a divergent second
+    implementation that could disagree with `resolve_provenance` on tier.
+
+    NEVER RAISES: any unexpected error resolves to tier="none" with a
+    diagnostic reason, mirroring `resolve_provenance`'s own guarantee.
+
+    Returns:
+        {"tier": <same 4 tier strings resolve_provenance returns>,
+         "reason": <non-empty human string — which axes were checked and
+         why (none) authorized, or what dpkg --verify found>}.
+    """
+    reasons: list[str] = []
+    tier = "none"
+    try:
+        if systemd_unit is not None:
+            tier = _resolve_systemd_provenance(str(systemd_unit), reasons=reasons)
+        elif port is not None:
+            tier = _resolve_port_provenance(
+                port, proto=proto or "tcp", bind_ip=bind_ip,
+                docker_snapshot=docker_snapshot, reasons=reasons,
+            )
+        elif path is not None:
+            tier = _resolve_path_provenance(str(path), verify_cache=verify_cache, reasons=reasons)
+        elif package is not None:
+            tier = _resolve_package_provenance(str(package), reasons=reasons)
+        else:
+            reasons.append("no artifact axis provided (path/port/systemd_unit/package all None)")
+            tier = "none"
+    except Exception as exc:  # belt-and-suspenders — this function must NEVER raise.
+        logger.warning("explain_provenance: unexpected error, returning tier='none': %s", exc)
+        tier = "none"
+        reasons = [f"internal error during provenance explanation: {exc}"]
+
+    if not reasons:
+        reasons = [f"resolved tier={tier!r} with no axis-level detail recorded"]
+
+    return {"tier": tier, "reason": "; ".join(reasons)}
+
+
+def port_listener_lineage(port, proto: str = "tcp") -> dict:
+    """Best-effort, unprivileged process lineage for a port's own-UID listener.
+
+    Reuses `_own_uid_listener_pid` for PID resolution — the SAME mechanism
+    Spec #305's own-UID narrowing already performs (no new PID discovery
+    here). If no own-UID listener resolves for this port/proto, returns
+    available=False and never fabricates a pid/exe/ppid/cwd.
+
+    All /proc reads (exe, ppid via /proc/<pid>/stat, parent exe, cwd) are
+    unprivileged and individually best-effort: a missing/inaccessible /proc
+    entry degrades that ONE field to None rather than failing the whole
+    lineage. NEVER RAISES.
+
+    Returns:
+        {"pid": int | None, "exe": str | None, "ppid": int | None,
+         "parent_exe": str | None, "cwd": str | None, "available": bool,
+         "note": str}
+    """
+    result: dict = {
+        "pid": None, "exe": None, "ppid": None, "parent_exe": None,
+        "cwd": None, "available": False, "note": "",
+    }
+
+    try:
+        pid = _own_uid_listener_pid(port, proto)
+    except Exception as exc:
+        logger.debug("port_listener_lineage: _own_uid_listener_pid failed: %s", exc)
+        pid = None
+
+    if pid is None:
+        result["note"] = "no own-UID listener resolved for this port/proto"
+        return result
+
+    result["pid"] = pid
+    result["available"] = True
+
+    try:
+        result["exe"] = os.readlink(f"/proc/{pid}/exe")
+    except Exception as exc:
+        logger.debug("port_listener_lineage: readlink exe failed for pid %s: %s", pid, exc)
+
+    ppid: int | None = None
+    try:
+        stat_text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        # /proc/<pid>/stat shape: "pid (comm) state ppid ..." — comm may
+        # itself contain spaces/parens, so split on the LAST ')' to safely
+        # skip past the whole comm field regardless of its contents.
+        after_comm = stat_text.rsplit(")", 1)[-1].split()
+        ppid = int(after_comm[1])  # after_comm[0] = state, [1] = ppid
+        result["ppid"] = ppid
+    except Exception as exc:
+        logger.debug("port_listener_lineage: /proc/%s/stat parse failed: %s", pid, exc)
+
+    if ppid is not None:
+        try:
+            result["parent_exe"] = os.readlink(f"/proc/{ppid}/exe")
+        except Exception as exc:
+            logger.debug(
+                "port_listener_lineage: readlink parent exe failed for ppid %s: %s", ppid, exc,
+            )
+
+    try:
+        result["cwd"] = os.readlink(f"/proc/{pid}/cwd")
+    except Exception as exc:
+        logger.debug("port_listener_lineage: readlink cwd failed for pid %s: %s", pid, exc)
+
+    result["note"] = "resolved via own-UID listener PID (/proc reads, best-effort)"
+    return result

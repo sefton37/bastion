@@ -1147,3 +1147,222 @@ def test_resolve_provenance_own_uid_secondary_identity_stale_trust_event_does_no
         "reach the own-UID secondary-identity call site too, not just the "
         "path/package axes."
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec #307 (trust engine Phase 4: causal enrichment of the residue) — NEW
+# tests for `explain_provenance` and `port_listener_lineage`.
+#
+# DoD coverage:
+#   test_explain_provenance_returns_tier_and_distinct_reason_per_outcome     -> DOD-1, DOD-24
+#   test_explain_provenance_never_raises_on_garbage_input                   -> DOD-1, DOD-25
+#   test_port_listener_lineage_returns_pid_exe_ppid_for_own_uid_listener     -> DOD-2, DOD-26
+#   test_port_listener_lineage_unavailable_when_no_own_uid_listener_found   -> DOD-2, DOD-27
+#
+# All 4 tests MUST FAIL before provenance.py implements `explain_provenance`
+# and `port_listener_lineage` — an AttributeError (symbol absent), never a
+# typo/import error.
+#
+# API CONTRACT this test file establishes for the two new symbols (TDD —
+# these tests define the interface the implementer builds against; the
+# spec pins the symbol NAMES and return-dict KEYS, not the internal
+# mechanism):
+#
+#   def explain_provenance(<same args as resolve_provenance>) -> dict
+#       {"tier": <same 4 tier strings resolve_provenance returns>,
+#        "reason": <non-empty human string — which axes were checked and
+#        why none authorized, or what dpkg --verify found>}. Reuses the
+#        SAME internal resolvers resolve_provenance uses — never raises.
+#
+#   def port_listener_lineage(port, proto="tcp") -> dict
+#       {"pid": int | None, "exe": str | None, "ppid": int | None,
+#        "parent_exe": str | None, "cwd": str | None, "available": bool,
+#        "note": str}. Reuses `_own_uid_listener_pid` for PID resolution
+#       (no new PID mechanism) — best-effort /proc reads; available=False
+#       (never fabricated) when no own-UID listener resolves.
+# ---------------------------------------------------------------------------
+
+def test_explain_provenance_returns_tier_and_distinct_reason_per_outcome():
+    """explain_provenance returns {"tier": str, "reason": str} for at least
+    3 distinct outcomes (none / sudo_installed / integrity_broken), each
+    with a NON-EMPTY reason, and the three reason strings are PAIRWISE
+    DISTINCT — not a constant placeholder string reused across every
+    outcome (a hardcoded reason would satisfy a naive existence check while
+    violating the whole point of the mechanism: "which axes were checked
+    and why").
+
+    Also confirms explain_provenance's tier for the integrity_broken case
+    matches resolve_provenance's OWN tier for the identical input — proving
+    explain_provenance reuses the SAME internal resolvers rather than a
+    divergent second implementation that could disagree with it.
+
+    DoD trace: DOD-1, DOD-24. Fails pre-implementation: AttributeError —
+    provenance.py has no `explain_provenance` yet.
+    """
+    provenance = _import_provenance()
+
+    # Outcome 1: 'none' — not dpkg-owned, no repo root, no trust event.
+    fake_run_none = _make_run_mock(dpkg_rc=1)
+    with mock.patch("subprocess.run", side_effect=fake_run_none):
+        result_none = provenance.explain_provenance(path="/scratch/nowhere-notable")
+
+    # Outcome 2: 'sudo_installed' — dpkg-owned, clean dpkg --verify.
+    fake_run_sudo = _make_run_mock(
+        dpkg_stdout=b"openssh-server: /usr/sbin/sshd\n", dpkg_rc=0,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run_sudo):
+        result_sudo = provenance.explain_provenance(path="/usr/sbin/sshd")
+
+    # Outcome 3: 'integrity_broken' — dpkg-owned, real md5-mismatch verify line.
+    fake_run_broken = _make_run_mock(
+        dpkg_stdout=b"somepkg: /the/target/path\n", dpkg_rc=0,
+        dpkg_verify_stdout=b"??5?????? /the/target/path\n", dpkg_verify_rc=1,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run_broken):
+        result_broken = provenance.explain_provenance(path="/the/target/path")
+
+    for label, result in (
+        ("none", result_none), ("sudo_installed", result_sudo),
+        ("integrity_broken", result_broken),
+    ):
+        assert isinstance(result, dict), (
+            f"{label}: explain_provenance did not return a dict: {result!r}"
+        )
+        assert "tier" in result and "reason" in result, (
+            f"{label}: explain_provenance result missing 'tier'/'reason' keys: {result!r}"
+        )
+        assert isinstance(result["reason"], str) and result["reason"].strip(), (
+            f"{label}: reason must be a non-empty string, got {result['reason']!r}"
+        )
+
+    assert result_none["tier"] == "none", f"result_none={result_none!r}"
+    assert result_sudo["tier"] == "sudo_installed", f"result_sudo={result_sudo!r}"
+    assert result_broken["tier"] == "integrity_broken", f"result_broken={result_broken!r}"
+
+    reasons = {result_none["reason"], result_sudo["reason"], result_broken["reason"]}
+    assert len(reasons) == 3, (
+        f"the 3 outcomes' reason strings are not pairwise distinct — got "
+        f"{[result_none['reason'], result_sudo['reason'], result_broken['reason']]!r}. "
+        "A hardcoded/constant reason across every outcome would defeat the whole "
+        "point of the mechanism (Spec #307: 'which axes were checked and why')."
+    )
+
+    # explain_provenance must reuse the SAME internal resolvers as
+    # resolve_provenance — the two must never disagree on tier for the
+    # identical input.
+    with mock.patch("subprocess.run", side_effect=fake_run_broken):
+        cross_check_tier = provenance.resolve_provenance(path="/the/target/path")
+    assert cross_check_tier == result_broken["tier"], (
+        f"resolve_provenance returned {cross_check_tier!r} but explain_provenance "
+        f"returned tier {result_broken['tier']!r} for the IDENTICAL input — "
+        "explain_provenance must reuse the same internal resolvers, never a "
+        "divergent second implementation that could disagree."
+    )
+
+
+def test_explain_provenance_never_raises_on_garbage_input():
+    """explain_provenance never raises, regardless of missing, wrong-typed,
+    or empty arguments — mirrors resolve_provenance's own garbage-input
+    resilience guarantee (DOD-12 in the Phase 1-3 tests above).
+
+    DoD trace: DOD-1, DOD-25. Fails pre-implementation: AttributeError —
+    provenance.py has no `explain_provenance` yet.
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(dpkg_rc=1)
+    garbage_calls = [
+        {},
+        {"path": None},
+        {"path": 12345},
+        {"port": "not-a-port"},
+        {"port": object()},
+        {"systemd_unit": 3.14},
+        {"package": None},
+    ]
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        for kwargs in garbage_calls:
+            try:
+                result = provenance.explain_provenance(**kwargs)
+            except Exception as exc:  # noqa: BLE001 — this IS the property under test
+                pytest.fail(
+                    f"explain_provenance(**{kwargs!r}) raised {exc!r}; it must "
+                    "NEVER raise, even on garbage input."
+                )
+            assert isinstance(result, dict) and "tier" in result and "reason" in result, (
+                f"explain_provenance(**{kwargs!r}) returned malformed result: {result!r}"
+            )
+            assert result["tier"] in (
+                "sudo_installed", "operator_authorized", "integrity_broken", "none",
+            ), (
+                f"explain_provenance(**{kwargs!r}) returned non-tier value "
+                f"{result['tier']!r}"
+            )
+            assert isinstance(result["reason"], str), (
+                f"explain_provenance(**{kwargs!r}) returned non-string reason "
+                f"{result['reason']!r}"
+            )
+
+
+def test_port_listener_lineage_returns_pid_exe_ppid_for_own_uid_listener():
+    """port_listener_lineage resolves pid/exe/ppid for a real own-UID
+    listener. Uses THIS TEST PROCESS's own real PID (os.getpid()) as the
+    `ss -tlnp` owner PID, so the subsequent /proc reads (exe, ppid, cwd) hit
+    genuine, live /proc entries — no filesystem mocking needed beyond the
+    `ss -tlnp` PID resolution itself (which reuses `_own_uid_listener_pid`,
+    per the spec's "no new PID mechanism" constraint).
+
+    DoD trace: DOD-2, DOD-26. Fails pre-implementation: AttributeError —
+    provenance.py has no `port_listener_lineage` yet.
+    """
+    provenance = _import_provenance()
+    own_pid = os.getpid()
+    ss_stdout = (
+        b"State   Recv-Q  Send-Q     Local Address:Port      Peer Address:Port   Process\n"
+        b"LISTEN  0       128            0.0.0.0:8642              0.0.0.0:*      "
+        b"users:((\"python3\",pid=" + str(own_pid).encode() + b",fd=23))\n"
+    )
+    fake_run = _make_run_mock(ss_stdout=ss_stdout, ss_rc=0)
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.port_listener_lineage(8642, proto="tcp")
+
+    assert isinstance(result, dict), f"port_listener_lineage did not return a dict: {result!r}"
+    for key in ("pid", "exe", "ppid", "parent_exe", "cwd", "available", "note"):
+        assert key in result, f"port_listener_lineage result missing key {key!r}: {result!r}"
+
+    assert result.get("available") is True, (
+        f"expected available=True for a resolvable own-UID listener; got {result!r}"
+    )
+    assert result.get("pid") == own_pid, f"result={result!r}, expected pid={own_pid}"
+    assert result.get("exe"), f"expected a non-empty 'exe' path; got {result!r}"
+    assert result.get("ppid") is not None, f"expected a resolved 'ppid'; got {result!r}"
+
+
+def test_port_listener_lineage_unavailable_when_no_own_uid_listener_found():
+    """port_listener_lineage returns available=False (never fabricates a
+    pid/exe/ppid) when no own-UID listener resolves for the port/proto —
+    the port is either unbound or owned by a different UID. Reuses the
+    module's existing `_SS_MIXED_OUTPUT` fixture (port 9999 has no
+    users:(...) owner field shown at all).
+
+    DoD trace: DOD-2, DOD-27 (fail-safe / best-effort). Fails
+    pre-implementation: AttributeError — provenance.py has no
+    `port_listener_lineage` yet.
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0)
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.port_listener_lineage(9999, proto="tcp")
+
+    assert isinstance(result, dict), f"port_listener_lineage did not return a dict: {result!r}"
+    for key in ("pid", "exe", "ppid", "parent_exe", "cwd", "available", "note"):
+        assert key in result, f"port_listener_lineage result missing key {key!r}: {result!r}"
+
+    assert result.get("available") is False, (
+        f"expected available=False for a port with no own-UID listener; got {result!r}"
+    )
+    assert not result.get("pid"), (
+        f"pid must not be fabricated when unavailable; got {result!r}"
+    )
+    assert not result.get("exe"), (
+        f"exe must not be fabricated when unavailable; got {result!r}"
+    )
