@@ -52,6 +52,7 @@ SETTINGS_DEFAULTS = {
     # WS2 digest watermark — advances after each successful digest send (Spec #268)
     "last_digested_finding_id": "0",
     "operator_repo_roots": "[]",                  # JSON array of operator-owned repo root paths; used by provenance.resolve_provenance for path containment (Spec #302). Empty by default — does NOT implicitly authorize $HOME.
+    "authtap_collector_interval_seconds": "300",  # authtap.py collect_authorization_events cadence (Spec #305, trust engine Phase 2)
 }
 
 
@@ -84,6 +85,25 @@ def init_bastion_db(db_path: Path) -> None:
         CREATE TABLE IF NOT EXISTS settings (
             key   TEXT PRIMARY KEY,
             value TEXT NOT NULL
+        )
+        """
+    )
+    # trust_events — authorization-tap output (Spec #305, trust engine Phase 2).
+    # One row per real authorization EVENT (a dpkg install/upgrade the operator
+    # actually ran, a sudo command the operator actually invoked), timestamped
+    # so a future decay mechanism (Phase 3) can age it. UNIQUE constraint is
+    # belt-and-suspenders dedup alongside authtap.py's own byte-offset
+    # watermark (INSERT OR IGNORE idiom, mirrors the settings table's own).
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS trust_events (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind          TEXT NOT NULL,
+            subject       TEXT NOT NULL,
+            authorized_at TEXT NOT NULL,
+            source_file   TEXT NOT NULL,
+            collected_at  TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE(kind, subject, authorized_at, source_file)
         )
         """
     )

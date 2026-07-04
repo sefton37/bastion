@@ -45,6 +45,7 @@ import ai_collector as _ai_collector
 import trivy_collector as _trivy_collector
 import remote_collector as _remote_collector
 import severity_rules as _severity_rules
+import authtap
 
 # ---------------------------------------------------------------------------
 # BASE_DIR and DB paths — env-overridable
@@ -708,6 +709,30 @@ def _ai_collect_job() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Authorization-tap collector job — trust engine Phase 2 (Spec #305).
+# Fires immediately on startup + every authtap_collector_interval_seconds
+# (default 300s). Ingests real authorization EVENTS (dpkg installs/upgrades,
+# sudo commands) from /var/log/dpkg.log and /var/log/auth.log into the
+# trust_events table, feeding provenance.resolve_provenance's trust-event
+# corroboration source.
+# ---------------------------------------------------------------------------
+
+def _authtap_collect_job() -> None:
+    """APScheduler job: collect authorization-tap trust_events from logs.
+
+    Calls authtap.collect_authorization_events() which incrementally tails
+    /var/log/dpkg.log and /var/log/auth.log using per-file byte-offset
+    watermarks. Resulting trust_events rows corroborate
+    provenance.resolve_provenance's operator_authorized tier (Spec #305).
+    """
+    try:
+        n = authtap.collect_authorization_events(BASTION_DB)
+        logger.info("_authtap_collect_job: wrote %d trust_events row(s)", n)
+    except Exception as exc:
+        logger.error("_authtap_collect_job: failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
 # Trivy CVE-scan collector job — scans running container images daily (DOD-14, DOD-16)
 # Fires immediately on daemon startup + every trivy_collector_interval_seconds (>= 86400s).
 # Sequential per-image scanning; per-image timeout prevents one large image from
@@ -919,6 +944,25 @@ def main() -> None:
     )
     _scheduler.add_job(_ai_collect_job, trigger=IntervalTrigger(seconds=ai_collector_interval), id="ai_collect_job", name="AI-activity collector", replace_existing=True, next_run_time=datetime.now(timezone.utc))
     logger.info("Registered ai_collect_job (interval=%ds, fires immediately)", ai_collector_interval)
+
+    # Register authorization-tap collector job — fires immediately + every
+    # authtap_collector_interval_seconds (default 300s). Always-on (no
+    # enabled toggle): local log reads only, no network egress, no privilege
+    # escalation (Spec #305).
+    authtap_interval = int(
+        _db.get_setting("authtap_collector_interval_seconds", "300", BASTION_DB) or "300"
+    )
+    _scheduler.add_job(
+        _authtap_collect_job,
+        trigger=IntervalTrigger(seconds=authtap_interval),
+        id="authtap_collect_job",
+        name="Authorization-tap collector",
+        replace_existing=True,
+        next_run_time=datetime.now(timezone.utc),
+    )
+    logger.info(
+        "Registered authtap_collect_job (interval=%ds, fires immediately)", authtap_interval
+    )
 
     # Register real-time tap drain job — drains bastion-tap.py spool every 10s (DOD-16, DOD-18)
     _scheduler.add_job(

@@ -1,14 +1,16 @@
 """
 test_provenance.py — Provenance resolver tests for Bastion Spec #302
-(trust engine Phase 1: provenance-based suppression gate).
+(trust engine Phase 1: provenance-based suppression gate), extended by
+Spec #305 (trust engine Phase 2: authorization tap + own-UID narrowing).
 
-DoD coverage:
+DoD coverage (Phase 1, Spec #302 — unmodified except the one rewrite noted):
   test_resolve_provenance_dpkg_owned_path_is_sudo_installed              -> DOD-3
   test_resolve_provenance_system_systemd_unit_is_sudo_installed          -> DOD-4
   test_resolve_provenance_user_systemd_unit_is_operator_authorized       -> DOD-5
   test_resolve_provenance_path_in_operator_repo_root_is_operator_authorized -> DOD-6
   test_resolve_provenance_docker_published_port_is_operator_authorized  -> DOD-7
-  test_resolve_provenance_own_uid_listener_is_operator_authorized       -> DOD-8
+  test_resolve_provenance_own_uid_listener_is_operator_authorized       -> DOD-8 (Phase 1) /
+                                                                           DOD-21 (Phase 2, REWRITTEN fixture)
   test_resolve_provenance_scratch_path_is_none                         -> DOD-9
   test_resolve_provenance_unowned_listener_is_none                     -> DOD-10
   test_resolve_provenance_default_empty_roots_does_not_authorize_home_dir -> DOD-11 (adversarial)
@@ -16,7 +18,17 @@ DoD coverage:
   test_resolve_provenance_never_raises_on_subprocess_error             -> DOD-13
   test_resolve_provenance_repo_root_prefix_lookalike_is_none           -> extra (DOD-2 count, adversarial)
 
-All tests MUST FAIL before provenance.py exists (ModuleNotFoundError).
+DoD coverage (Phase 2, Spec #305 — new):
+  test_resolve_provenance_path_corroborated_by_trust_event_is_operator_authorized    -> DOD-17
+  test_resolve_provenance_package_corroborated_by_trust_event_is_operator_authorized -> DOD-18
+  test_resolve_provenance_trust_event_subject_prefix_lookalike_is_none              -> DOD-19 (adversarial)
+  test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none       -> DOD-22 (adversarial)
+
+All tests MUST FAIL before provenance.py exists (ModuleNotFoundError), or —
+for the Phase 2 tests — before db.py creates the trust_events table
+(sqlite3.OperationalError: no such table) or before resolve_provenance
+implements the new `package` param / trust-event corroboration / own-UID
+secondary-identity narrowing described below.
 
 API CONTRACT this test file establishes for provenance.py (TDD: tests define
 the interface the implementer builds against):
@@ -62,6 +74,7 @@ Path.home(); tailnet-shaped IPs use the generic placeholder 100.64.0.10
 """
 
 import json
+import os
 import subprocess
 import sqlite3
 import sys
@@ -172,6 +185,69 @@ def _seed_operator_repo_roots(tmp_path: Path, roots: list) -> Path:
     conn.commit()
     conn.close()
     return db_path
+
+
+def _seed_trust_event(
+    tmp_path: Path,
+    kind: str,
+    subject: str,
+    authorized_at: str = "2026-07-04T00:00:00-05:00",
+    source_file: str = "/var/log/auth.log",
+) -> Path:
+    """Create (or reuse) an isolated bastion.db under tmp_path and insert one
+    trust_events row directly via SQL (Spec #305).
+
+    This seeds authorization-tap OUTPUT directly so provenance.py's CONSUMER
+    side (the trust-event corroboration logic) is tested in isolation from
+    authtap.py's collector — composition between the two is proven separately
+    by the full-suite / analyzer composition DoD checks (DOD-24/25/27).
+
+    Pre-Phase-2 (before db.py creates the trust_events table), this raises
+    sqlite3.OperationalError ('no such table: trust_events') — the expected
+    TDD red state.
+    """
+    import db as _db
+    db_path = tmp_path / "bastion.db"
+    if not db_path.exists():
+        _db.init_bastion_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT OR IGNORE INTO trust_events(kind, subject, authorized_at, source_file) "
+        "VALUES (?, ?, ?, ?)",
+        (kind, subject, authorized_at, source_file),
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+def _make_readlink_mock(proc_exe_map: dict):
+    """Build an os.readlink side_effect for own-UID secondary-identity tests
+    (Spec #305).
+
+    Intercepts /proc/<pid>/exe lookups per `proc_exe_map` (e.g.
+    {"/proc/4242/exe": "/usr/bin/python3.12"}); any /proc/.../exe path NOT in
+    the map raises FileNotFoundError (matches real /proc semantics when a
+    PID no longer exists / cannot be introspected). Any OTHER path is passed
+    through to the REAL os.readlink so unrelated symlink resolution
+    elsewhere (e.g. Path.resolve() on tmp_path fixtures) is unaffected.
+
+    Covers BOTH an `os.readlink(f"/proc/{pid}/exe")` implementation AND a
+    `Path(f"/proc/{pid}/exe").resolve()` implementation — CPython's
+    realpath() bottoms out in os.readlink() for symlink path components
+    either way, so patching "os.readlink" catches both call styles.
+    """
+    _real_readlink = os.readlink
+
+    def _fake_readlink(path, *args, **kwargs):
+        key = str(path)
+        if "/proc/" in key and key.endswith("/exe"):
+            if key in proc_exe_map:
+                return proc_exe_map[key]
+            raise FileNotFoundError(f"simulated: no such proc exe link: {key}")
+        return _real_readlink(path, *args, **kwargs)
+
+    return _fake_readlink
 
 
 # ---------------------------------------------------------------------------
@@ -303,20 +379,86 @@ def test_resolve_provenance_docker_published_port_is_operator_authorized():
 # DOD-8 — own-UID listener -> operator_authorized
 # ---------------------------------------------------------------------------
 
-def test_resolve_provenance_own_uid_listener_is_operator_authorized():
+def test_resolve_provenance_own_uid_listener_is_operator_authorized(tmp_path, monkeypatch):
     """A listening port whose unprivileged `ss -tlnp` output shows process
     info (users:(...)) — i.e. it belongs to the invoking user's own UID — is
-    operator_authorized.
+    operator_authorized ONLY when its PID->exe ALSO resolves a secondary
+    identity (here: dpkg-owned).
 
-    DoD trace: DOD-8.
+    REWRITTEN for Spec #305's own-UID narrowing: own-UID ownership ALONE is
+    no longer sufficient (security rationale — a raw backdoor listener bound
+    under the operator's own UID must not be waved through merely because it
+    happens to run as the operator). See
+    test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none
+    for the adversarial false-negative this rule closes, and DOD-23's
+    citation requirement in provenance.py. This is an intentional,
+    security-motivated behavior CHANGE, not a regression: same test name
+    (per the spec's explicit instruction), new fixture (a secondary identity
+    is now required for the assertion to hold).
+
+    DoD trace: DOD-8 (Phase 1 axis, composition-checked) / DOD-21 (Phase 2,
+    rewritten fixture, Spec #305).
     """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
     provenance = _import_provenance()
-    fake_run = _make_run_mock(ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1)
-    with mock.patch("subprocess.run", side_effect=fake_run):
+    import db as _db
+    _db.init_bastion_db(tmp_path / "bastion.db")  # isolated, empty trust_events/repo_roots
+
+    fake_run = _make_run_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1, dpkg_rc=0,
+    )
+    fake_readlink = _make_readlink_mock({"/proc/4242/exe": "/usr/bin/python3.12"})
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink):
         result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="0.0.0.0")
     assert result == "operator_authorized", (
-        f"own-UID listener on port 8642/tcp resolved {result!r}, expected "
-        f"'operator_authorized'"
+        f"own-UID listener on port 8642/tcp whose PID (4242) -> exe "
+        f"(/usr/bin/python3.12) is dpkg-owned (a real secondary identity) "
+        f"resolved {result!r}, expected 'operator_authorized' (Spec #305 "
+        "own-UID narrowing: UID ownership PLUS a real secondary identity IS "
+        "still authorized)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-22 — ADVERSARIAL (Spec #305): own-UID listener WITHOUT a secondary
+# identity resolves 'none' -- closes the false negative Phase 1 left open
+# (own-UID ownership ALONE is no longer sufficient).
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none(
+    tmp_path, monkeypatch
+):
+    """ADVERSARIAL — closes the false negative Spec #305 was written to fix:
+    an own-UID listener whose PID->exe resolves NO dpkg package, is NOT
+    inside any operator_repo_roots entry, and matches NO trust_event must
+    resolve 'none'. A raw backdoor listener bound under the operator's own
+    UID (no owning package, no repo, no sudo history) must no longer be
+    waved through as operator_authorized merely because it happens to run
+    as the operator's own UID.
+
+    DoD trace: DOD-22 (safety, adversarial).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+    import db as _db
+    _db.init_bastion_db(tmp_path / "bastion.db")  # isolated, empty trust_events/repo_roots
+
+    fake_run = _make_run_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1, dpkg_rc=1,
+    )
+    fake_readlink = _make_readlink_mock(
+        {"/proc/4242/exe": "/opt/mystery/unpackaged-binary"}
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink):
+        result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="0.0.0.0")
+    assert result == "none", (
+        f"own-UID listener on port 8642/tcp whose exe "
+        f"(/opt/mystery/unpackaged-binary) is not dpkg-owned, not inside "
+        f"any operator_repo_roots entry, and matches no trust_event "
+        f"resolved {result!r}, expected 'none' — own-UID ownership ALONE "
+        "must no longer authorize (Spec #305 own-UID narrowing)."
     )
 
 
@@ -491,4 +633,101 @@ def test_resolve_provenance_repo_root_prefix_lookalike_is_none(tmp_path, monkeyp
         f"({lookalike_dir!r}) resolved {result!r}; a naive string-prefix "
         f"containment check would wrongly authorize this. Configured root "
         f"was {real_root!r} only."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #305 (trust-engine Phase 2) — trust-event corroboration on the path
+# and (new) package axes.
+# ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# DOD-17 — a path that EXACTLY matches a sudo_command trust_events subject
+# resolves operator_authorized.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_path_corroborated_by_trust_event_is_operator_authorized(
+    tmp_path, monkeypatch
+):
+    """A path that EXACTLY matches a sudo_command trust_events subject is
+    operator_authorized, even when dpkg does not own it and it is outside
+    any operator_repo_roots entry — the trust-event corroboration is a
+    SEPARATE authorization source, not a repackaging of dpkg/repo-root
+    (Spec #305).
+
+    DoD trace: DOD-17.
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    _seed_trust_event(tmp_path, kind="sudo_command", subject="/usr/local/bin/foo")
+
+    fake_run = _make_run_mock(dpkg_rc=1)  # NOT dpkg-owned
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/usr/local/bin/foo")
+    assert result == "operator_authorized", (
+        f"path '/usr/local/bin/foo' exactly matching a seeded sudo_command "
+        f"trust_event resolved {result!r}, expected 'operator_authorized'."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-18 — a package name that EXACTLY matches a dpkg_install trust_events
+# subject resolves operator_authorized via the new `package` parameter.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_package_corroborated_by_trust_event_is_operator_authorized(
+    tmp_path, monkeypatch
+):
+    """A package name that EXACTLY matches a dpkg_install trust_events
+    subject resolves operator_authorized via the new `package` parameter on
+    resolve_provenance (Spec #305 — an additive axis, not a repurposing of
+    the existing `path` axis: a package name is not a path).
+
+    DoD trace: DOD-18.
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    _seed_trust_event(tmp_path, kind="dpkg_install", subject="foo")
+
+    fake_run = _make_run_mock(dpkg_rc=1)
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(package="foo")
+    assert result == "operator_authorized", (
+        f"package 'foo' exactly matching a seeded dpkg_install trust_event "
+        f"resolved {result!r}, expected 'operator_authorized'."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-19 — ADVERSARIAL: a trust_event subject PREFIX-lookalike must NOT be
+# authorized — exact match only, never substring/prefix (mirrors the DOD-11
+# repo-root discipline).
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_trust_event_subject_prefix_lookalike_is_none(
+    tmp_path, monkeypatch
+):
+    """ADVERSARIAL: a path that merely shares a string PREFIX with a seeded
+    sudo_command trust_event subject — but is NOT that exact path — must
+    NOT be authorized. Mirrors the existing repo-root prefix-lookalike
+    discipline (test_resolve_provenance_repo_root_prefix_lookalike_is_none),
+    now applied to trust-event corroboration (Spec #305).
+
+    DoD trace: DOD-19 (behavior, adversarial).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    _seed_trust_event(tmp_path, kind="sudo_command", subject="/usr/local/bin/foo")
+
+    fake_run = _make_run_mock(dpkg_rc=1)
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/usr/local/bin/foo-evil")
+    assert result == "none", (
+        f"path '/usr/local/bin/foo-evil' (a PREFIX-lookalike of the seeded "
+        f"trust_event subject '/usr/local/bin/foo') resolved {result!r}; "
+        "trust-event corroboration must be EXACT match only, never "
+        "prefix/substring."
     )

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-provenance.py — Bastion trust engine Phase 1: provenance resolver (Spec #302).
+provenance.py — Bastion trust engine Phase 1: provenance resolver (Spec #302),
+extended by Phase 2: authorization-event corroboration + own-UID narrowing
+(Spec #305).
 
 THE PRINCIPLE (Axelsson 2000 base-rate fallacy): an intrusion-detection
 monitor cannot alert on "unusual" — the false-alarm rate governs usefulness.
@@ -9,17 +11,38 @@ authorized provenance and surface only the no-provenance residue. This module
 is the resolver half of that suppressor (the gate itself lives in
 analyzer.build_analyze_payload).
 
-`resolve_provenance(...)` maps an artifact (a file path, a systemd unit, or a
-listening/published port) to one of three authorization tiers:
+`resolve_provenance(...)` maps an artifact (a file path, a package name, a
+systemd unit, or a listening/published port) to one of three authorization
+tiers:
 
   - "sudo_installed"      — a dpkg-owned file, or a systemd unit whose
                              FragmentPath is under /etc/systemd.
   - "operator_authorized" — a systemd unit whose FragmentPath is under
                              ~/.config/systemd/user, a path contained inside a
-                             configured `operator_repo_roots` entry, a
-                             docker-published port, or an own-UID listening
-                             process.
+                             configured `operator_repo_roots` entry, a path or
+                             package name corroborated by a real
+                             authorization EVENT recorded in `trust_events`
+                             (Spec #305 — see below), a docker-published
+                             port, or an own-UID listening process WHOSE
+                             executable ALSO resolves a secondary identity
+                             (Spec #305 own-UID narrowing — see below).
   - "none"                — no authorized provenance found.
+
+SPEC #305 (trust engine Phase 2) additions:
+  - Trust-event corroboration: a `path` that EXACTLY matches a `sudo_command`
+    trust_events subject, or a `package` that EXACTLY matches a
+    `dpkg_install` trust_events subject, resolves "operator_authorized".
+    EXACT match only — never prefix/substring (same discipline as the
+    existing operator_repo_roots containment guarantee).
+  - Own-UID narrowing: an own-UID listening port is NO LONGER sufficient on
+    its own. The listener's PID must additionally resolve (via
+    /proc/<pid>/exe) a SECONDARY identity — dpkg-owned, inside
+    operator_repo_roots, or matched by a trust_event — or the port resolves
+    "none". This closes a real false negative: a raw backdoor listener bound
+    under the operator's own UID (no owning package, no repo, no sudo
+    history) must no longer be waved through as "operator_authorized" merely
+    because it happens to run as the operator (Spec #305, security-motivated
+    behavior change — see `_own_uid_secondary_identity`).
 
 NEVER RAISES (DOD-12, DOD-13): every subprocess/IO call is wrapped in
 try/except; any unexpected error resolves to "none", never an exception.
@@ -37,7 +60,10 @@ derived at runtime via Path.home() / the `operator_repo_roots` setting
 
 import json
 import logging
+import os
+import sqlite3
 import subprocess
+import re
 from pathlib import Path
 
 import collector
@@ -129,6 +155,38 @@ def _is_dpkg_owned(path: str) -> bool:
     return proc.returncode == 0
 
 
+# ---------------------------------------------------------------------------
+# Trust-event corroboration (Spec #305, Phase 2) — reads the same bastion.db
+# that _get_operator_repo_roots already opens. EXACT match only, never
+# prefix/substring (DOD-19's adversarial guarantee mirrors DOD-11's).
+# ---------------------------------------------------------------------------
+
+def _trust_event_matches(kind: str, subject: str) -> bool:
+    """True iff a trust_events row exists with this EXACT (kind, subject)
+    pair. Never raises — a missing db/table, or any other error, resolves to
+    False (no corroboration), same fail-safe discipline as every other
+    provenance signal in this module.
+    """
+    try:
+        import db as _db  # local import: always resolves the CURRENT db module
+        db_path = _db.BASTION_DB
+    except Exception as exc:
+        logger.debug("_trust_event_matches: db import failed: %s", exc)
+        return False
+
+    try:
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT 1 FROM trust_events WHERE kind=? AND subject=? LIMIT 1",
+            (kind, subject),
+        ).fetchone()
+        conn.close()
+        return row is not None
+    except Exception as exc:
+        logger.debug("_trust_event_matches(%r, %r) failed: %s", kind, subject, exc)
+        return False
+
+
 def _resolve_path_provenance(path: str) -> str:
     try:
         if _is_dpkg_owned(path):
@@ -143,6 +201,30 @@ def _resolve_path_provenance(path: str) -> str:
     except Exception as exc:
         logger.warning("_resolve_path_provenance: repo-root check failed: %s", exc)
 
+    # Spec #305 trust-event corroboration: a path that EXACTLY matches a
+    # sudo_command trust_events subject is operator_authorized — a SEPARATE
+    # authorization source from dpkg/repo-root, not a repackaging of either.
+    try:
+        if _trust_event_matches("sudo_command", path):
+            return "operator_authorized"
+    except Exception as exc:
+        logger.warning("_resolve_path_provenance: trust-event check failed: %s", exc)
+
+    return "none"
+
+
+def _resolve_package_provenance(package: str) -> str:
+    """Spec #305 (Phase 2) — new, additive axis: a package name that EXACTLY
+    matches a dpkg_install trust_events subject is operator_authorized. This
+    is NOT a repurposing of the path axis — a package name is not a path,
+    and dpkg -S already unconditionally authorizes any dpkg-owned PATH
+    regardless of trust_events. Never raises.
+    """
+    try:
+        if _trust_event_matches("dpkg_install", package):
+            return "operator_authorized"
+    except Exception as exc:
+        logger.warning("_resolve_package_provenance: trust-event check failed: %s", exc)
     return "none"
 
 
@@ -237,30 +319,41 @@ def _docker_published_match(port, proto: str, docker_snapshot: list[dict]) -> bo
     return False
 
 
-def _is_own_uid_listener(port, proto: str) -> bool:
+_PID_RE = re.compile(r"pid=(\d+)")
+
+
+def _own_uid_listener_pid(port, proto: str) -> int | None:
+    """Return the PID of the own-UID listener bound to `port`/`proto`, or
+    None if no own-UID (unprivileged `ss -tlnp` shows process info via
+    users:(...)) listener matches.
+
+    Extends the Phase 1 boolean-only `_is_own_uid_listener` check to also
+    expose the listener's PID, so callers can resolve a SECONDARY identity
+    for it (Spec #305 own-UID narrowing — see `_own_uid_secondary_identity`).
+    """
     # The own-UID mechanism is only meaningful for TCP (ss -tlnp lists TCP
     # listeners); Phase 1 scopes port-provenance to docker-published + own-UID
     # TCP only (see Spec #302 Out-of-Scope — full root/other-UID attribution
     # is deferred).
     if _normalize_proto(proto) != "tcp":
-        return False
+        return None
     try:
         port_n = int(port)
     except (TypeError, ValueError):
-        return False
+        return None
     try:
         proc = subprocess.run(
             ["ss", "-tlnp"], capture_output=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        logger.debug("_is_own_uid_listener: ss -tlnp failed: %s", exc)
-        return False
+        logger.debug("_own_uid_listener_pid: ss -tlnp failed: %s", exc)
+        return None
     if proc.returncode != 0:
-        return False
+        return None
     try:
         stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
     except Exception:
-        return False
+        return None
     for line in stdout.splitlines():
         stripped = line.strip()
         if not stripped or stripped.startswith("State"):
@@ -278,9 +371,66 @@ def _is_own_uid_listener(port, proto: str) -> bool:
             continue
         if line_port != port_n:
             continue
-        has_owner = any(p.startswith("users:(") for p in parts[4:])
-        if has_owner:
+        owner_field = next((p for p in parts[4:] if p.startswith("users:(")), None)
+        if not owner_field:
+            continue
+        match = _PID_RE.search(owner_field)
+        if not match:
+            continue
+        try:
+            return int(match.group(1))
+        except ValueError:
+            continue
+    return None
+
+
+def _is_own_uid_listener(port, proto: str) -> bool:
+    """Backward-compat boolean form — True iff an own-UID listener PID
+    resolves for this port/proto (Phase 1 behavior, unchanged). Phase 2
+    callers (`_resolve_port_provenance`) use `_own_uid_listener_pid` directly
+    so they can additionally check a secondary identity (Spec #305 own-UID
+    narrowing).
+    """
+    return _own_uid_listener_pid(port, proto) is not None
+
+
+def _own_uid_secondary_identity(pid: int) -> bool:
+    """Spec #305 own-UID narrowing: own-UID ownership of a listening port is
+    NO LONGER sufficient on its own for operator_authorized. The listener's
+    PID must ALSO resolve, via /proc/<pid>/exe, a SECONDARY identity:
+    dpkg-owned, inside a configured operator_repo_roots entry, or matched by
+    a sudo_command trust_event. This closes a real false negative: a raw
+    backdoor listener bound under the operator's own UID (no owning package,
+    no repo, no sudo history) must no longer be waved through as
+    operator_authorized merely because it happens to run as the operator's
+    own UID. This is an intentional, security-motivated behavior CHANGE from
+    Phase 1 (Spec #305), not a regression — never raises.
+    """
+    try:
+        exe_path = os.readlink(f"/proc/{pid}/exe")
+    except Exception as exc:
+        logger.debug("_own_uid_secondary_identity: readlink failed for pid %s: %s", pid, exc)
+        return False
+
+    try:
+        if _is_dpkg_owned(exe_path):
             return True
+    except Exception as exc:
+        logger.warning("_own_uid_secondary_identity: dpkg check failed: %s", exc)
+
+    try:
+        roots = _get_operator_repo_roots()
+        if _path_in_operator_roots(exe_path, roots):
+            return True
+    except Exception as exc:
+        logger.warning("_own_uid_secondary_identity: repo-root check failed: %s", exc)
+
+    try:
+        if _trust_event_matches("sudo_command", exe_path):
+            return True
+    except Exception as exc:
+        logger.warning("_own_uid_secondary_identity: trust-event check failed: %s", exc)
+
     return False
 
 
@@ -303,8 +453,13 @@ def _resolve_port_provenance(
     except Exception as exc:
         logger.warning("_resolve_port_provenance: docker-published check failed: %s", exc)
 
+    # Spec #305 own-UID narrowing: own-UID ownership ALONE is no longer
+    # sufficient for operator_authorized — the listener's PID must ALSO
+    # resolve a secondary identity (see _own_uid_secondary_identity's
+    # docstring for the security rationale this behavior change closes).
     try:
-        if _is_own_uid_listener(port, proto):
+        pid = _own_uid_listener_pid(port, proto)
+        if pid is not None and _own_uid_secondary_identity(pid):
             return "operator_authorized"
     except Exception as exc:
         logger.warning("_resolve_port_provenance: own-UID check failed: %s", exc)
@@ -323,11 +478,13 @@ def resolve_provenance(
     bind_ip: str | None = None,
     systemd_unit: str | None = None,
     docker_snapshot: list[dict] | None = None,
+    package: str | None = None,
 ) -> str:
     """Resolve an artifact to an authorization tier. NEVER raises.
 
-    Exactly one of `path`, `port`, `systemd_unit` is normally populated per
-    call — see the module docstring for the resolution rules on each axis.
+    Exactly one of `path`, `port`, `systemd_unit`, `package` is normally
+    populated per call — see the module docstring for the resolution rules
+    on each axis.
 
     `docker_snapshot`, if provided, is used in place of a fresh
     collector.snapshot_docker_published_ports() call — this lets a caller
@@ -337,9 +494,11 @@ def resolve_provenance(
 
     Args:
         path: a file path (or a cwd used as a proxy path for a non-file
-            artifact) to resolve via dpkg ownership / operator_repo_roots.
+            artifact) to resolve via dpkg ownership / operator_repo_roots /
+            trust-event corroboration (Spec #305).
         port: a port number to resolve via docker-published-ports / own-UID
-            listener.
+            listener (own-UID additionally requires a secondary identity —
+            Spec #305 own-UID narrowing).
         proto: protocol for the port axis ("tcp"/"udp"/"tcp6"/"udp6").
         bind_ip: accepted for API completeness / future use; not currently
             required to disambiguate port matches (docker/own-UID matching is
@@ -347,6 +506,9 @@ def resolve_provenance(
         systemd_unit: a systemd unit name to resolve via its FragmentPath.
         docker_snapshot: an optional pre-fetched
             collector.snapshot_docker_published_ports() result.
+        package: a package name (NOT a path) to resolve via trust-event
+            corroboration against a dpkg_install trust_events subject
+            (Spec #305 — new, additive axis).
 
     Returns:
         "sudo_installed", "operator_authorized", or "none". Never raises.
@@ -363,6 +525,9 @@ def resolve_provenance(
 
         if path is not None:
             return _resolve_path_provenance(str(path))
+
+        if package is not None:
+            return _resolve_package_provenance(str(package))
 
         return "none"
     except Exception as exc:  # belt-and-suspenders — this function must NEVER raise.

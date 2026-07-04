@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
 provenance_regression_check.py — grounded regression proof for Bastion
-Spec #302 (trust engine Phase 1: provenance-based suppression gate).
+Spec #302 (trust engine Phase 1: provenance-based suppression gate), extended
+by Spec #305 (trust engine Phase 2: authorization tap + own-UID narrowing).
 
 Proves, against REAL ai_activity data pulled from the live bastion.db (READ
 ONLY — this script never writes to it, see Step 3 below), that:
@@ -16,11 +17,29 @@ ONLY — this script never writes to it, see Step 3 below), that:
      external-looking host/port with no docker-publish and no own-UID
      listener) resolves 'none' — the suppression gate does NOT over-suppress.
 
+Spec #305 (Phase 2) extends this script with two further REAL, non-mocked
+assertions (DOD-30):
+
+  3. Running authtap.collect_authorization_events() against the REAL
+     /var/log/dpkg.log and /var/log/auth.log produces at least one real
+     trust_events row — proves the parser works on real log syntax, not just
+     hand-crafted test fixtures. This call writes into the REAL bastion.db
+     (the live authorization tap's own target) — the ONLY write this script
+     makes to a non-scratch database, and it is exactly what the live
+     collector daemon does on its own schedule (legitimate, intended write).
+  4. The live bastion daemon's OWN listening port (discovered via the real
+     health_port setting) resolves 'operator_authorized' under the new
+     own-UID-narrowing rule against the real, unmocked system (`ss -tlnp`,
+     `dpkg -S`, `/proc/<pid>/exe` — no mocks) — proves the own-UID narrowing
+     doesn't accidentally break the daemon's own self-provenance.
+
 The operator_repo_roots setting is configured in an ISOLATED SCRATCH bastion.db
 (a fresh temp directory, selected via the BASTION_BASE_DIR env override that
 db.py already supports) — the REAL bastion.db is opened in SQLite read-only
-URI mode (mode=ro) purely to pull real ai_activity rows for the grounding
-proof, and this script issues no INSERT/UPDATE/DELETE against it anywhere.
+URI mode (mode=ro) for the Phase 1 grounding proof (Steps 1/4), and this
+script issues no INSERT/UPDATE/DELETE against it anywhere EXCEPT the Phase 2
+authtap collector call in Step 7 (which is the live tap's own legitimate write
+path, not a bespoke mutation from this script).
 
 PUBLIC-REPO HYGIENE: every path is derived via Path.home(); no hardcoded
 operator home path, email, or fleet IP appears in this file.
@@ -62,6 +81,13 @@ def main() -> int:
             file=sys.stderr,
         )
         return 1
+
+    # Idempotent schema/settings migration — mirrors exactly what
+    # daemon.py's main() runs on every startup (CREATE TABLE IF NOT EXISTS +
+    # INSERT OR IGNORE only); ensures the Spec #305 trust_events table exists
+    # before Step 7 below, even if the live daemon process hasn't been
+    # restarted since this deploy yet. Never destructive.
+    _db_real.init_bastion_db(real_bastion_db)
 
     # --- Step 2: derive the operator repo roots (Path.home(), NEVER hardcoded) --
     operator_roots = [
@@ -169,6 +195,73 @@ def main() -> int:
             )
         else:
             print(f"OK: no-provenance external port {external_port}/tcp -> none (kept).")
+
+        # --- Step 7 (Spec #305, DOD-30a): run the REAL authorization-tap
+        # collector against the REAL /var/log/dpkg.log and /var/log/auth.log,
+        # writing into the REAL bastion.db (the live tap's own legitimate
+        # write path — this is the ONLY non-scratch database this script
+        # writes to). Proves the parser works on real log syntax, not just
+        # hand-crafted test fixtures. -------------------------------------
+        import authtap
+        try:
+            authtap.collect_authorization_events(real_bastion_db)
+        except Exception as exc:
+            failures.append(
+                f"authtap.collect_authorization_events raised {exc!r} against "
+                "the real /var/log/dpkg.log and /var/log/auth.log; it must "
+                "NEVER raise (Spec #305 DOD-30a)."
+            )
+        else:
+            trust_events_conn = sqlite3.connect(
+                f"file:{real_bastion_db}?mode=ro", uri=True
+            )
+            trust_events_count = trust_events_conn.execute(
+                "SELECT COUNT(*) FROM trust_events"
+            ).fetchone()[0]
+            trust_events_conn.close()
+            if trust_events_count < 1:
+                failures.append(
+                    "authtap.collect_authorization_events against the real "
+                    "/var/log/dpkg.log and /var/log/auth.log produced 0 "
+                    f"trust_events rows in {real_bastion_db} — expected >= 1 "
+                    "real row (Spec #305 DOD-30a)."
+                )
+            else:
+                print(
+                    f"OK: real trust_events row count = {trust_events_count} "
+                    "(Spec #305 DOD-30a, authtap against real logs)."
+                )
+
+        # --- Step 8 (Spec #305, DOD-30b): the LIVE bastion daemon's own
+        # listening port (from the real health_port setting) resolves
+        # 'operator_authorized' under the new own-UID-narrowing rule against
+        # the real, unmocked system (ss -tlnp / dpkg -S / /proc/<pid>/exe —
+        # no mocks anywhere in this step). -----------------------------------
+        health_port_conn = sqlite3.connect(f"file:{real_bastion_db}?mode=ro", uri=True)
+        health_port_row = health_port_conn.execute(
+            "SELECT value FROM settings WHERE key='health_port'"
+        ).fetchone()
+        health_port_conn.close()
+        health_port = int(health_port_row[0]) if health_port_row else 5007
+
+        tier = provenance.resolve_provenance(
+            port=health_port, proto="tcp", bind_ip="127.0.0.1",
+        )
+        if tier != "operator_authorized":
+            failures.append(
+                f"Live bastion daemon's own listening port {health_port}/tcp "
+                f"(from the real health_port setting) resolved {tier!r} under "
+                "the new own-UID-narrowing rule; expected "
+                "'operator_authorized' (its exe should be a dpkg-owned "
+                "python interpreter) (Spec #305 DOD-30b). Is the bastion "
+                "daemon currently running (`systemctl --user status "
+                "bastion.service`)?"
+            )
+        else:
+            print(
+                f"OK: live daemon port {health_port}/tcp -> operator_authorized "
+                "(Spec #305 DOD-30b, own-UID narrowing against the real system)."
+            )
 
     finally:
         shutil.rmtree(scratch_dir, ignore_errors=True)
