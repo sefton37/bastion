@@ -23,6 +23,7 @@ PRIME DIRECTIVE: observe, report, advise — never act.
 
 import ast
 import json
+import subprocess
 import sys
 import unittest.mock
 from pathlib import Path
@@ -941,7 +942,16 @@ def test_per_artifact_three_distinct_events_produce_three_findings(tmp_path, mon
     _daemon.BASTION_DB = bastion_db
     _daemon.ARCHIVE_DB = archive_db
 
-    with patch("urllib.request.urlopen", side_effect=_mock_urlopen):
+    # Spec #302: build_analyze_payload now resolves each port artifact's
+    # provenance via real subprocess calls (dpkg/systemctl/ss/docker) when not
+    # otherwise mocked. This test predates Spec #302 and asserts on artifact
+    # COUNT, not provenance — pin every subprocess.run call to "not found" (rc=1)
+    # so all 3 ports deterministically resolve 'none' regardless of what else
+    # happens to be listening on the host running this test (e.g. an unrelated
+    # own-UID process could otherwise coincidentally occupy one of these ports).
+    _no_match = subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=b"")
+    with patch("urllib.request.urlopen", side_effect=_mock_urlopen), \
+         patch("subprocess.run", return_value=_no_match):
         _daemon._analyze_job()
 
     # Verify 3 findings in archive DB
@@ -1470,6 +1480,277 @@ def test_observation_grounding_generalizes_beyond_rdp_3389(tmp_archive_db):
     assert "neutralized" in result["observation"].lower(), (
         f"Neutralized observation text missing 'neutralized' keyword. "
         f"Got: {result['observation']!r}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #302 — provenance-based suppression gate (trust engine, Phase 1)
+#
+# These 7 tests exercise the GATE build_analyze_payload gains on top of its
+# existing salience filter, not the resolver itself (see test_provenance.py
+# for resolve_provenance's own unit tests). resolve_provenance is MOCKED
+# throughout so these tests control the tier deterministically and never
+# touch a real dpkg/systemd/docker/ss.
+# ---------------------------------------------------------------------------
+
+def _patch_resolve_provenance(analyzer_module, fake):
+    """Patch resolve_provenance regardless of whether analyzer.py imported it
+    via `import provenance` (attribute access: analyzer.provenance.
+    resolve_provenance) or `from provenance import resolve_provenance` (bound
+    name: analyzer.resolve_provenance) — tries both, patches whichever
+    attribute actually exists on the freshly-imported analyzer module.
+    """
+    if hasattr(analyzer_module, "resolve_provenance"):
+        return unittest.mock.patch.object(analyzer_module, "resolve_provenance", fake)
+    if hasattr(analyzer_module, "provenance"):
+        return unittest.mock.patch.object(
+            analyzer_module.provenance, "resolve_provenance", fake
+        )
+    raise AssertionError(
+        "analyzer.py exposes neither a `resolve_provenance` name nor a "
+        "`provenance` module attribute — cannot locate the provenance "
+        "resolver to patch. analyzer.py must `import provenance` or "
+        "`from provenance import resolve_provenance` (DOD-16)."
+    )
+
+
+def test_build_analyze_payload_suppresses_operator_authorized_port_listener():
+    """An unexpected port listener that resolves to an authorized provenance
+    tier, and is NOT notably exposed (exposure not in internet/lan), is
+    dropped from the analyze payload by the new suppression gate.
+
+    DoD trace: DOD-18.
+    """
+    analyzer = _import_analyzer()
+    event = {
+        'source': 'port_map_collector',
+        'data': json.dumps({
+            'diff': [
+                {'ip': '100.64.0.10', 'port': 8642, 'proto': 'tcp',
+                 'status': 'unexpected', 'exposure': 'tailnet'},
+            ]
+        }),
+    }
+    fake_resolve = lambda *a, **kw: "operator_authorized"
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])
+    assert result == [], (
+        f"Authorized, non-exposed port listener was not suppressed. result={result}"
+    )
+
+
+def test_build_analyze_payload_keeps_exposed_authorized_port_listener():
+    """An authorized-but-EXPOSED port (exposure in internet/lan, e.g. a
+    docker-published port bound to all interfaces) still surfaces per Spec
+    #295's exposure model — provenance suppression composes with exposure,
+    it does not override it.
+
+    DoD trace: DOD-19 (composition with Spec #295).
+    """
+    analyzer = _import_analyzer()
+    event = {
+        'source': 'port_map_collector',
+        'data': json.dumps({
+            'diff': [
+                {'ip': '0.0.0.0', 'port': 5678, 'proto': 'tcp',
+                 'status': 'unexpected_wide', 'exposure': 'lan'},
+            ]
+        }),
+    }
+    fake_resolve = lambda *a, **kw: "operator_authorized"
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])
+    assert any('5678' in str(e) for e in result), (
+        f"Authorized BUT lan-exposed port 5678 was suppressed; it must still "
+        f"surface per composition with Spec #295's exposure model. result={result}"
+    )
+
+
+def test_build_analyze_payload_suppresses_operator_authorized_ai_activity_file_path():
+    """An ai_activity event whose target_type='file_path' resolves to an
+    authorized provenance tier is dropped, even though it has a risk flag set
+    (secrets_path=1) that would otherwise make it salient.
+
+    DoD trace: DOD-20.
+    """
+    analyzer = _import_analyzer()
+    target_path = str(Path.home() / "dev" / "example-repo" / ".env")
+    event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Read',
+            'target_type': 'file_path',
+            'target_value': target_path,
+            'cwd': str(Path.home() / "dev" / "example-repo"),
+            'cloud_mcp_egress': 0,
+            'secrets_path': 1,
+            'subagent_spawn': 0,
+            'network_command': 0,
+        }),
+    }
+
+    def fake_resolve(*args, **kwargs):
+        values = list(args) + list(kwargs.values())
+        if any(v == target_path for v in values):
+            return "operator_authorized"
+        return "none"
+
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])
+    assert result == [], (
+        f"file_path ai_activity artifact resolving operator_authorized was "
+        f"not suppressed. result={result}"
+    )
+
+
+def test_build_analyze_payload_suppresses_operator_authorized_ai_activity_via_cwd():
+    """A bash-type ai_activity event has no meaningful file-path target (its
+    target_value is a shell command, not a path); provenance must resolve via
+    the event's cwd instead. A cwd inside an authorized location suppresses
+    the event even though the flagged command itself targets an
+    external-looking host (Spec #302's single-resolution-axis design).
+
+    DoD trace: DOD-21.
+    """
+    analyzer = _import_analyzer()
+    operator_cwd = str(Path.home() / "dev" / "example-agent")
+    event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Bash',
+            'target_type': 'bash',
+            'target_value': 'curl -sf http://100.64.0.10:8642/health',
+            'cwd': operator_cwd,
+            'cloud_mcp_egress': 0,
+            'secrets_path': 0,
+            'subagent_spawn': 0,
+            'network_command': 1,
+        }),
+    }
+
+    def fake_resolve(*args, **kwargs):
+        values = list(args) + list(kwargs.values())
+        if any(v == operator_cwd for v in values):
+            return "operator_authorized"
+        return "none"
+
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])
+    assert result == [], (
+        f"bash ai_activity artifact resolving operator_authorized VIA CWD "
+        f"was not suppressed (cwd={operator_cwd!r}). result={result}"
+    )
+
+
+def test_build_analyze_payload_keeps_no_provenance_ai_activity():
+    """An ai_activity event whose provenance resolves to 'none' is kept — it
+    is exactly the no-provenance residue the suppression gate exists to
+    surface.
+
+    DoD trace: DOD-22.
+    """
+    analyzer = _import_analyzer()
+    event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Bash',
+            'target_type': 'bash',
+            'target_value': 'python3 -m http.server 8000',
+            'cwd': '/tmp/scratch-example',
+            'cloud_mcp_egress': 0,
+            'secrets_path': 0,
+            'subagent_spawn': 0,
+            'network_command': 1,
+        }),
+    }
+    fake_resolve = lambda *a, **kw: "none"
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])
+    assert len(result) == 1, (
+        f"No-provenance ai_activity event was dropped; expected it to be "
+        f"kept. result={result}"
+    )
+    assert 'http.server' in str(result[0]), (
+        f"Kept event does not contain expected artifact. result={result}"
+    )
+
+
+def test_build_analyze_payload_keeps_event_when_resolve_provenance_raises():
+    """If resolve_provenance raises for any reason, the gate must fail OPEN —
+    keep the artifact rather than silently dropping a finding because the
+    resolver broke.
+
+    DoD trace: DOD-23 (adversarial resilience, fail-open).
+    """
+    analyzer = _import_analyzer()
+    event = {
+        'source': 'port_map_collector',
+        'data': json.dumps({
+            'diff': [
+                {'ip': '100.64.0.20', 'port': 9999, 'proto': 'tcp',
+                 'status': 'unexpected', 'exposure': 'tailnet'},
+            ]
+        }),
+    }
+
+    def fake_resolve(*args, **kwargs):
+        raise RuntimeError("simulated resolver crash")
+
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])  # must not raise
+
+    assert any('9999' in str(e) for e in result), (
+        f"Event was dropped even though resolve_provenance raised; the gate "
+        f"must fail OPEN (keep the artifact) on any resolver error. result={result}"
+    )
+
+
+def test_build_analyze_payload_calls_docker_snapshot_at_most_once_per_invocation():
+    """The docker-published-ports snapshot (a subprocess-backed read) must be
+    fetched AT MOST ONCE per build_analyze_payload invocation, not once per
+    flagged artifact, to stay inside the daemon's analyze-cycle budget when
+    many artifacts are flagged.
+
+    Patches subprocess.run with a call-counter that recognizes a 'docker ps'
+    invocation regardless of whether provenance.py reaches it via
+    `import collector; collector.snapshot_docker_published_ports()` or
+    `from collector import snapshot_docker_published_ports` — either style
+    bottoms out in collector.py's own `subprocess.run(["docker", "ps", ...])`
+    call, so patching subprocess.run itself is import-style-independent.
+
+    DoD trace: DOD-24 (adversarial performance).
+    """
+    analyzer = _import_analyzer()
+
+    events = []
+    for port in (8001, 8002, 8003, 8004, 8005):
+        events.append({
+            'source': 'port_map_collector',
+            'data': json.dumps({
+                'diff': [{'ip': '100.64.0.30', 'port': port, 'proto': 'tcp',
+                          'status': 'unexpected', 'exposure': 'tailnet'}]
+            }),
+        })
+
+    docker_ps_call_count = 0
+
+    def _counting_run(cmd, *args, **kwargs):
+        nonlocal docker_ps_call_count
+        cmd_str = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+        if "docker" in cmd_str and "ps" in cmd_str:
+            docker_ps_call_count += 1
+        # Benign, deterministic "nothing found" response for ANY subprocess
+        # call (dpkg/systemctl/ss/docker) so no real system command ever
+        # executes and every artifact resolves quickly and identically.
+        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout=b"", stderr=b"")
+
+    with unittest.mock.patch('subprocess.run', side_effect=_counting_run):
+        result = analyzer.build_analyze_payload(events)
+
+    assert docker_ps_call_count <= 1, (
+        f"docker ps was invoked {docker_ps_call_count} times for 5 flagged "
+        f"port artifacts; expected <=1 (fetched once per invocation, not "
+        f"once per artifact). result={result}"
     )
 
 

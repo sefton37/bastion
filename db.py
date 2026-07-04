@@ -51,6 +51,7 @@ SETTINGS_DEFAULTS = {
     "log_level": "INFO",
     # WS2 digest watermark — advances after each successful digest send (Spec #268)
     "last_digested_finding_id": "0",
+    "operator_repo_roots": "[]",                  # JSON array of operator-owned repo root paths; used by provenance.resolve_provenance for path containment (Spec #302). Empty by default — does NOT implicitly authorize $HOME.
 }
 
 

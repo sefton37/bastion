@@ -39,6 +39,9 @@ import urllib.request
 import os
 from pathlib import Path
 
+import collector
+import provenance
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -214,6 +217,69 @@ _STRUCTURED_OUTPUT_FORMAT = {
 }
 
 
+def _port_listener_provenance_suppressed(entry: dict, docker_snapshot: list[dict]) -> bool:
+    """Spec #302 — port pillar provenance suppression gate.
+
+    True iff this port_map_collector diff entry resolves to an authorized
+    provenance tier (sudo_installed / operator_authorized) AND is not notably
+    exposed (composition with Spec #295 — DOD-19: an authorized-but-exposed
+    listener, exposure in internet/lan, still surfaces).
+
+    FAILS OPEN (DOD-23): if resolve_provenance raises, returns False (keep
+    the artifact) rather than suppress on a broken resolver.
+    """
+    try:
+        tier = provenance.resolve_provenance(
+            port=entry.get("port"),
+            proto=entry.get("proto") or "tcp",
+            bind_ip=entry.get("ip"),
+            docker_snapshot=docker_snapshot,
+        )
+    except Exception as exc:
+        logger.warning(
+            "build_analyze_payload: resolve_provenance raised for port artifact "
+            "%r; failing open (keeping artifact): %s", entry, exc,
+        )
+        return False
+
+    if tier not in ("sudo_installed", "operator_authorized"):
+        return False
+
+    # Spec #295 composition: authorized but internet/lan-exposed still surfaces.
+    return entry.get("exposure") not in ("internet", "lan")
+
+
+def _ai_activity_provenance_suppressed(data: dict) -> bool:
+    """Spec #302 — AI-activity pillar provenance suppression gate.
+
+    AI-activity has no exposure axis (unlike the port pillar): an authorized
+    target is suppressed unconditionally. Resolves via the event's
+    target_value (when target_type=='file_path') or its cwd (for bash/
+    subagent/mcp/url/other target types) — a single resolution axis (DOD-21,
+    the Spec #302 flagged design decision to resolve via path/cwd only, not
+    literal network-target parsing).
+
+    FAILS OPEN (DOD-23): if resolve_provenance raises, returns False (keep
+    the artifact).
+    """
+    target_type = data.get("target_type")
+    artifact_path = data.get("target_value") if target_type == "file_path" else data.get("cwd")
+    if not artifact_path:
+        return False
+
+    try:
+        tier = provenance.resolve_provenance(path=artifact_path)
+    except Exception as exc:
+        logger.warning(
+            "build_analyze_payload: resolve_provenance raised for ai_activity "
+            "artifact (path=%r); failing open (keeping artifact): %s",
+            artifact_path, exc,
+        )
+        return False
+
+    return tier in ("sudo_installed", "operator_authorized")
+
+
 def build_analyze_payload(events: list[dict]) -> list[dict]:
     """Filter raw DB events to only salient signals for LLM analysis.
 
@@ -227,6 +293,14 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
 
     Other sources: passed through as-is.
 
+    Spec #302 — provenance-based suppression gate (trust engine Phase 1):
+    both the port pillar and the AI-activity pillar additionally resolve each
+    candidate artifact's provenance (provenance.resolve_provenance) and drop
+    it BEFORE it reaches the LLM if authorized (composing with, not
+    replacing, the exposure model above and the #418 observation-grounding
+    gate downstream). See _port_listener_provenance_suppressed /
+    _ai_activity_provenance_suppressed above.
+
     Returns [] when no salient events remain.
 
     Args:
@@ -237,6 +311,24 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
         Filtered list of dicts for the LLM payload.
     """
     salient: list[dict] = []
+
+    # Spec #302, DOD-24 — the docker-published-ports snapshot is a
+    # subprocess-backed read; fetch it AT MOST ONCE per invocation (not once
+    # per flagged port artifact) and reuse it across every
+    # resolve_provenance(port=...) call below.
+    _docker_snapshot_cache: dict = {}
+
+    def _docker_snapshot() -> list[dict]:
+        if "snapshot" not in _docker_snapshot_cache:
+            try:
+                _docker_snapshot_cache["snapshot"] = collector.snapshot_docker_published_ports()
+            except Exception as exc:
+                logger.warning(
+                    "build_analyze_payload: snapshot_docker_published_ports failed: %s", exc
+                )
+                _docker_snapshot_cache["snapshot"] = []
+        return _docker_snapshot_cache["snapshot"]
+
     for event in events:
         source = event.get("source", "")
         data_str = event.get("data", "{}")
@@ -252,6 +344,7 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                 entry for entry in diff
                 if isinstance(entry, dict)
                 and entry.get("status") not in ("expected", "baseline_ok")
+                and not _port_listener_provenance_suppressed(entry, _docker_snapshot())
             ]
             if flagged:
                 salient.append({"source": source, "diff": flagged})
@@ -259,9 +352,13 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
         elif source in ("ai_activity", "ai_activity_rt"):
             # ai_activity_rt (real-time tap) is treated identically to ai_activity
             # (batch poller) — same saliency filter, same append path. (DOD-28)
-            if isinstance(data, dict) and any(
-                data.get(flag, 0)
-                for flag in ("cloud_mcp_egress", "secrets_path", "subagent_spawn", "network_command")
+            if (
+                isinstance(data, dict)
+                and any(
+                    data.get(flag, 0)
+                    for flag in ("cloud_mcp_egress", "secrets_path", "subagent_spawn", "network_command")
+                )
+                and not _ai_activity_provenance_suppressed(data)
             ):
                 salient.append(data)
 

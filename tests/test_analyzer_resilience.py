@@ -49,6 +49,7 @@ so that event is re-fetched and retried on the next 120s cycle.
 
 import json
 import sqlite3
+import subprocess
 import sys
 import time
 import urllib.error
@@ -198,7 +199,15 @@ def test_successful_artifact_still_flagged(tmp_path, monkeypatch):
         diff_entry={"ip": "0.0.0.0", "port": 8888, "proto": "tcp", "status": "unexpected"},
     )
 
-    with patch("urllib.request.urlopen", return_value=_make_ok_response(8888)):
+    # Spec #302: build_analyze_payload now resolves this port artifact's
+    # provenance via real subprocess calls (dpkg/systemctl/ss/docker) when not
+    # otherwise mocked. This test predates Spec #302 and asserts on
+    # finding/flagged-row COUNTS, not provenance — pin subprocess.run to "not
+    # found" (rc=1) so port 8888 deterministically resolves 'none' regardless
+    # of what else happens to be listening on the host running this test.
+    _no_match = subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=b"")
+    with patch("urllib.request.urlopen", return_value=_make_ok_response(8888)), \
+         patch("subprocess.run", return_value=_no_match):
         _daemon._analyze_job()
 
     arc_conn = sqlite3.connect(str(_daemon.ARCHIVE_DB))
