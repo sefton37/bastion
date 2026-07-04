@@ -53,6 +53,7 @@ DOD-16: zero write-mode open() calls on the tapped logs (read-only, 'rb' only)
 
 import logging
 import sqlite3
+from datetime import datetime, timedelta
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -370,3 +371,104 @@ def collect_authorization_events(db_path) -> int:
 
     logger.info("collect_authorization_events: wrote %d trust_events row(s)", total)
     return total
+
+
+# ---------------------------------------------------------------------------
+# Optional bounded housekeeping (Spec #306, trust engine Phase 3) — NOT
+# wired into any scheduler here; a safe, tested, callable function for a
+# future spec to invoke on a cadence.
+# ---------------------------------------------------------------------------
+
+def prune_aged_trust_events(db_path, max_age_days: int | None = None) -> int:
+    """Delete trust_events rows whose `authorized_at` is STRICTLY older than
+    `max_age_days` (default: `db.get_setting('trust_event_max_age_days')`,
+    falling back to 90 if that read fails).
+
+    Handles BOTH the naive dpkg.log-style 'YYYY-MM-DD HH:MM:SS' timestamp
+    format and the offset-aware auth.log-style ISO-8601-with-microseconds
+    format — same `datetime.fromisoformat` parsing + same-kind-"now"
+    comparison discipline as provenance.py's trust-event decay logic.
+
+    FAIL-SAFE: a row whose `authorized_at` does not parse is left in place
+    (never deleted on ambiguity — the same asymmetric fail-safe direction as
+    provenance.py's decay: withhold the DELETE when unsure, not commit it).
+
+    NEVER raises — any error (missing db/parent dir, missing table, a bad
+    row) is caught; on any failure this returns 0 rather than propagating.
+
+    Args:
+        db_path: path to bastion.db (the local, gitignored, operational DB).
+        max_age_days: override for the age window; None reads the
+            `trust_event_max_age_days` setting from bastion.db.
+
+    Returns:
+        The count of trust_events rows actually deleted (0 on any error).
+
+    DOD-9: def prune_aged_trust_events.
+    """
+    if max_age_days is None:
+        try:
+            import db as _db  # local import: always resolves the CURRENT db module
+            max_age_days = int(
+                _db.get_setting("trust_event_max_age_days", default="90", db_path=db_path)
+            )
+        except Exception as exc:
+            logger.warning(
+                "prune_aged_trust_events: could not read trust_event_max_age_days "
+                "setting, defaulting to 90: %s", exc,
+            )
+            max_age_days = 90
+
+    conn = None
+    try:
+        conn = sqlite3.connect(str(db_path))
+        rows = conn.execute("SELECT id, authorized_at FROM trust_events").fetchall()
+    except Exception as exc:
+        logger.warning("prune_aged_trust_events: read failed for %s: %s", db_path, exc)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return 0
+
+    ids_to_delete: list[int] = []
+    for row_id, authorized_at in rows:
+        try:
+            parsed = datetime.fromisoformat(str(authorized_at))
+        except (ValueError, TypeError):
+            continue  # fail-safe: an unparseable timestamp is never deleted
+        try:
+            now = datetime.now(parsed.tzinfo) if parsed.tzinfo is not None else datetime.now()
+            if (now - parsed) > timedelta(days=max_age_days):
+                ids_to_delete.append(row_id)
+        except Exception:
+            continue  # fail-safe: a comparison error never deletes the row
+
+    if not ids_to_delete:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        return 0
+
+    deleted = 0
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.executemany(
+            "DELETE FROM trust_events WHERE id=?",
+            [(row_id,) for row_id in ids_to_delete],
+        )
+        conn.commit()
+        deleted = len(ids_to_delete)
+    except Exception as exc:
+        logger.warning("prune_aged_trust_events: delete failed for %s: %s", db_path, exc)
+        deleted = 0
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    logger.info("prune_aged_trust_events: deleted %d aged row(s) from %s", deleted, db_path)
+    return deleted

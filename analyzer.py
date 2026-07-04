@@ -249,7 +249,7 @@ def _port_listener_provenance_suppressed(entry: dict, docker_snapshot: list[dict
     return entry.get("exposure") not in ("internet", "lan")
 
 
-def _ai_activity_provenance_suppressed(data: dict) -> bool:
+def _ai_activity_provenance_suppressed(data: dict, verify_cache: dict | None = None) -> bool:
     """Spec #302 — AI-activity pillar provenance suppression gate.
 
     AI-activity has no exposure axis (unlike the port pillar): an authorized
@@ -258,6 +258,17 @@ def _ai_activity_provenance_suppressed(data: dict) -> bool:
     subagent/mcp/url/other target types) — a single resolution axis (DOD-21,
     the Spec #302 flagged design decision to resolve via path/cwd only, not
     literal network-target parsing).
+
+    `verify_cache` (Spec #306, trust engine Phase 3) is threaded straight
+    through to `resolve_provenance` so its per-package `dpkg --verify`
+    memoization spans every artifact in one `build_analyze_payload`
+    invocation (mirrors how `docker_snapshot` is threaded through the port
+    pillar's suppression gate).
+
+    NOTE (Spec #306 DOD-26): the tuple below MUST stay exactly
+    `("sudo_installed", "operator_authorized")` — the new "integrity_broken"
+    tier is deliberately NOT a member, so a tampered-but-once-trusted binary
+    surfaces instead of being suppressed like a plain sudo_installed artifact.
 
     FAILS OPEN (DOD-23): if resolve_provenance raises, returns False (keep
     the artifact).
@@ -268,7 +279,7 @@ def _ai_activity_provenance_suppressed(data: dict) -> bool:
         return False
 
     try:
-        tier = provenance.resolve_provenance(path=artifact_path)
+        tier = provenance.resolve_provenance(path=artifact_path, verify_cache=verify_cache)
     except Exception as exc:
         logger.warning(
             "build_analyze_payload: resolve_provenance raised for ai_activity "
@@ -318,6 +329,13 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
     # resolve_provenance(port=...) call below.
     _docker_snapshot_cache: dict = {}
 
+    # Spec #306 — one verify_cache per build_analyze_payload invocation,
+    # mirroring _docker_snapshot_cache: memoizes `dpkg --verify` stdout by
+    # package name across every resolve_provenance(path=...) call made by
+    # _ai_activity_provenance_suppressed below, so N artifacts owned by the
+    # SAME package cost at most one `dpkg --verify` subprocess invocation.
+    _verify_cache: dict = {}
+
     def _docker_snapshot() -> list[dict]:
         if "snapshot" not in _docker_snapshot_cache:
             try:
@@ -358,7 +376,7 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                     data.get(flag, 0)
                     for flag in ("cloud_mcp_egress", "secrets_path", "subagent_spawn", "network_command")
                 )
-                and not _ai_activity_provenance_suppressed(data)
+                and not _ai_activity_provenance_suppressed(data, verify_cache=_verify_cache)
             ):
                 salient.append(data)
 

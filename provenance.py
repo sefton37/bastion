@@ -2,7 +2,7 @@
 """
 provenance.py — Bastion trust engine Phase 1: provenance resolver (Spec #302),
 extended by Phase 2: authorization-event corroboration + own-UID narrowing
-(Spec #305).
+(Spec #305), and Phase 3: integrity re-check + bounded trust decay (Spec #306).
 
 THE PRINCIPLE (Axelsson 2000 base-rate fallacy): an intrusion-detection
 monitor cannot alert on "unusual" — the false-alarm rate governs usefulness.
@@ -44,6 +44,19 @@ SPEC #305 (trust engine Phase 2) additions:
     because it happens to run as the operator (Spec #305, security-motivated
     behavior change — see `_own_uid_secondary_identity`).
 
+SPEC #306 (trust engine Phase 3) additions:
+  - "integrity_broken"    — a dpkg-owned file whose on-disk content no longer
+                             matches its package (a real md5 mismatch
+                             reported by `dpkg --verify`, for a non-conffile).
+                             This is the classic implant/tamper signal: a
+                             file that was once "sudo_installed" trust cannot
+                             stay permanent once its content has changed. See
+                             `_path_integrity_broken`.
+  - Trust-event corroboration now DECAYS: a `trust_events` row only
+    corroborates while its `authorized_at` is within the configurable
+    `trust_event_max_age_days` setting (default 90) of now. An ancient
+    authorization event no longer confers trust — see `_trust_event_matches`.
+
 NEVER RAISES (DOD-12, DOD-13): every subprocess/IO call is wrapped in
 try/except; any unexpected error resolves to "none", never an exception.
 
@@ -64,6 +77,7 @@ import os
 import sqlite3
 import subprocess
 import re
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import collector
@@ -142,7 +156,21 @@ def _path_in_operator_roots(path: str, roots: list[Path]) -> bool:
 # Path-provenance: dpkg ownership, then operator_repo_roots containment.
 # ---------------------------------------------------------------------------
 
-def _is_dpkg_owned(path: str) -> bool:
+def _dpkg_ownership(path: str) -> tuple[bool, str | None]:
+    """Run `dpkg -S <path>` ONCE and return both the ownership boolean and
+    the owning package name from that SAME call (Spec #306 — the single
+    dpkg-ownership callsite discipline: the integrity check below reuses the
+    package name this call already produced instead of re-invoking `dpkg -S`).
+
+    dpkg -S output shape: '<package>[:<arch>][, <package2>...]: /absolute/path'
+    (occasionally multiple comma-separated owning packages for diversions/
+    alternatives — the first is taken). The ':<arch>' suffix, if present, is
+    stripped (mirrors authtap.py's `_parse_dpkg_line` arch-stripping idiom
+    for dpkg.log's 'pkg:arch' tokens).
+
+    Never raises. Returns (False, None) on any subprocess error, non-zero
+    return code, or unparseable output.
+    """
     try:
         proc = subprocess.run(
             ["dpkg", "-S", str(path)],
@@ -150,22 +178,216 @@ def _is_dpkg_owned(path: str) -> bool:
             timeout=_SUBPROCESS_TIMEOUT_SECONDS,
         )
     except Exception as exc:
-        logger.debug("_is_dpkg_owned: dpkg -S failed for %r: %s", path, exc)
+        logger.debug("_dpkg_ownership: dpkg -S failed for %r: %s", path, exc)
+        return False, None
+
+    if proc.returncode != 0:
+        return False, None
+
+    package: str | None = None
+    try:
+        stdout = (proc.stdout or b"").decode("utf-8", errors="replace")
+        first_line = next((ln for ln in stdout.splitlines() if ln.strip()), "")
+        pkg_list, sep, _ = first_line.partition(": ")
+        if sep:
+            first_pkg = pkg_list.split(",")[0].strip()
+            package = first_pkg.split(":")[0].strip() if first_pkg else None
+            package = package or None
+    except Exception as exc:
+        logger.debug("_dpkg_ownership: failed to parse package name for %r: %s", path, exc)
+        package = None
+
+    return True, package
+
+
+def _is_dpkg_owned(path: str) -> bool:
+    """Thin boolean wrapper over `_dpkg_ownership` — unchanged name/behavior
+    for its existing caller, `_own_uid_secondary_identity` (Spec #305), which
+    stays boolean-only (Spec #306 out-of-scope: no integrity-checking there).
+    """
+    owned, _package = _dpkg_ownership(path)
+    return owned
+
+
+# ---------------------------------------------------------------------------
+# Integrity re-check (Spec #306, trust engine Phase 3) — a dpkg-owned file
+# whose on-disk content no longer matches its package (a real md5 mismatch
+# from `dpkg --verify`) has LOST its trust: it must surface as
+# "integrity_broken", not stay silently "sudo_installed" forever.
+#
+# FAIL-SAFE (never fabricate an alarm from ambiguity): any dpkg --verify
+# subprocess error, an unresolved package name, a "missing ..." line, an
+# all-'?' "could not be checked" line, a conffile-marked line, or the absence
+# of a line matching the EXACT target path all resolve to "not broken" —
+# only a definite '5' (md5 mismatch) on a non-conffile line for the exact
+# target path counts.
+# ---------------------------------------------------------------------------
+
+# One dpkg --verify output line, e.g.:
+#   "??5?????? /the/target/path"          (real md5 mismatch, non-conffile)
+#   "??5?????? c /etc/thing"              (real md5 mismatch, but a conffile)
+#   "missing   /the/path"                 (file absent/unreadable)
+#   "????????? /the/path"                 ("could not be checked")
+#   "????????? c /etc/sudoers"            ("could not be checked", conffile)
+_VERIFY_LINE_RE = re.compile(r'^(?P<code>\S+)\s+(?:(?P<conffile>c)\s+)?(?P<path>/\S+)')
+
+
+def _dpkg_verify_stdout(package: str, verify_cache: dict | None) -> str:
+    """Run (or reuse a cached) `dpkg --verify <package>` and return its raw
+    stdout as text. THE single `dpkg --verify` callsite in this module
+    (DOD-4). `dpkg --verify`'s process return code is NOT a reliable signal
+    (grounded live: rc=0 was observed even with 'missing'/'?????????' lines)
+    — callers must always parse stdout directly, regardless of rc.
+
+    Memoized in `verify_cache` (if provided) keyed by package name, mirroring
+    the existing `docker_snapshot` parameter's caching contract exactly:
+    `None` means "compute fresh, no cross-call memoization"; a caller-
+    supplied dict is memoized into, so repeated calls for different files
+    owned by the SAME package cost at most one subprocess invocation per
+    invocation (Spec #306 performance requirement).
+
+    Never raises. Returns "" (empty stdout) on any subprocess error — this
+    produces no matching verify line, which callers treat fail-safe (keep
+    the existing tier, never fabricate integrity_broken).
+    """
+    if verify_cache is not None and package in verify_cache:
+        return verify_cache[package]
+
+    stdout_text = ""
+    try:
+        proc = subprocess.run(
+            ["dpkg", "--verify", package],
+            capture_output=True,
+            timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+        )
+        stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.debug("_dpkg_verify_stdout: dpkg --verify failed for %r: %s", package, exc)
+        stdout_text = ""
+
+    if verify_cache is not None:
+        verify_cache[package] = stdout_text
+
+    return stdout_text
+
+
+def _path_integrity_broken(
+    path: str, package: str | None, verify_cache: dict | None,
+) -> bool:
+    """True iff `dpkg --verify <package>` reports a definite md5 mismatch
+    (3rd character of the verify code is '5') for a line whose pathname
+    EXACTLY equals `path`, and that line is NOT marked as a conffile ('c').
+
+    FAIL-SAFE (returns False — never fabricates a tamper alarm) when: no
+    package resolved, `dpkg --verify` errored/returned nothing parseable, no
+    line matches the exact target path, the matching line is a 'missing' or
+    all-'?' ("could not be checked") line, or the matching line is a
+    conffile. A mismatch line for a DIFFERENT file owned by the same package
+    never affects this result (only the exact target path's own line is
+    consulted). Never raises.
+    """
+    if not package:
         return False
-    return proc.returncode == 0
+
+    try:
+        stdout_text = _dpkg_verify_stdout(package, verify_cache)
+    except Exception as exc:
+        logger.warning(
+            "_path_integrity_broken: dpkg --verify failed for package %r: %s",
+            package, exc,
+        )
+        return False
+
+    try:
+        target = str(path)
+        for raw_line in stdout_text.splitlines():
+            match = _VERIFY_LINE_RE.match(raw_line.strip())
+            if not match or match.group("path") != target:
+                continue
+            code = match.group("code")
+            is_conffile = match.group("conffile") == "c"
+            # Definitive answer for the exact target path — stop scanning.
+            return len(code) >= 3 and code[2] == "5" and not is_conffile
+    except Exception as exc:
+        logger.warning("_path_integrity_broken: parse failed for %r: %s", path, exc)
+        return False
+
+    return False
 
 
 # ---------------------------------------------------------------------------
 # Trust-event corroboration (Spec #305, Phase 2) — reads the same bastion.db
 # that _get_operator_repo_roots already opens. EXACT match only, never
 # prefix/substring (DOD-19's adversarial guarantee mirrors DOD-11's).
+#
+# Spec #306 (Phase 3) BOUNDED TRUST DECAY: a matching row only corroborates
+# while its `authorized_at` is within `trust_event_max_age_days` of now — an
+# ancient authorization event must not confer trust forever. Modified IN
+# PLACE (not a parallel freshness-aware function) so all 3 existing callers
+# (path-axis sudo_command, package-axis dpkg_install, own-UID-secondary-
+# identity sudo_command) become decay-gated automatically — see DOD-19B.
 # ---------------------------------------------------------------------------
+
+def _get_trust_event_max_age_days() -> int:
+    """Read the `trust_event_max_age_days` setting (default 90). Mirrors the
+    local-import idiom of `_get_operator_repo_roots`. Never raises; an
+    absent/unparseable setting resolves to the default 90.
+    """
+    raw = "90"
+    try:
+        import db as _db  # local import: always resolves the CURRENT db module
+        raw = _db.get_setting("trust_event_max_age_days", default="90")
+    except Exception as exc:
+        logger.warning("_get_trust_event_max_age_days: get_setting failed: %s", exc)
+        raw = "90"
+
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 90
+
+
+def _trust_event_is_fresh(authorized_at, max_age_days: int) -> bool:
+    """True iff `authorized_at` parses (via `datetime.fromisoformat`,
+    handling BOTH the naive dpkg.log-style 'YYYY-MM-DD HH:MM:SS' format and
+    the offset-aware auth.log-style ISO-8601-with-microseconds format) AND is
+    within `max_age_days` of now.
+
+    Builds a same-kind "now" (aware `now` for an aware timestamp, naive `now`
+    for a naive one) so the age subtraction never mixes aware and naive
+    datetimes (which raises TypeError).
+
+    FAIL-SAFE: an unparseable `authorized_at` is treated as NOT fresh (Spec
+    #306 — withhold trust on ambiguity, the mirror image of the integrity
+    check's "withhold the alarm on ambiguity"). Never raises.
+    """
+    try:
+        parsed = datetime.fromisoformat(str(authorized_at))
+    except (ValueError, TypeError) as exc:
+        logger.debug(
+            "_trust_event_is_fresh: unparseable authorized_at %r: %s",
+            authorized_at, exc,
+        )
+        return False
+
+    try:
+        now = datetime.now(parsed.tzinfo) if parsed.tzinfo is not None else datetime.now()
+        return (now - parsed) <= timedelta(days=max_age_days)
+    except Exception as exc:
+        logger.debug(
+            "_trust_event_is_fresh: comparison failed for %r: %s",
+            authorized_at, exc,
+        )
+        return False
+
 
 def _trust_event_matches(kind: str, subject: str) -> bool:
     """True iff a trust_events row exists with this EXACT (kind, subject)
-    pair. Never raises — a missing db/table, or any other error, resolves to
-    False (no corroboration), same fail-safe discipline as every other
-    provenance signal in this module.
+    pair AND at least one such row's `authorized_at` is within
+    `trust_event_max_age_days` of now (Spec #306 bounded trust decay). Never
+    raises — a missing db/table, or any other error, resolves to False (no
+    corroboration), same fail-safe discipline as every other provenance
+    signal in this module.
     """
     try:
         import db as _db  # local import: always resolves the CURRENT db module
@@ -176,23 +398,41 @@ def _trust_event_matches(kind: str, subject: str) -> bool:
 
     try:
         conn = sqlite3.connect(str(db_path))
-        row = conn.execute(
-            "SELECT 1 FROM trust_events WHERE kind=? AND subject=? LIMIT 1",
+        rows = conn.execute(
+            "SELECT authorized_at FROM trust_events WHERE kind=? AND subject=?",
             (kind, subject),
-        ).fetchone()
+        ).fetchall()
         conn.close()
-        return row is not None
     except Exception as exc:
         logger.debug("_trust_event_matches(%r, %r) failed: %s", kind, subject, exc)
         return False
 
+    if not rows:
+        return False
 
-def _resolve_path_provenance(path: str) -> str:
+    max_age_days = _get_trust_event_max_age_days()
+    return any(_trust_event_is_fresh(row[0], max_age_days) for row in rows)
+
+
+def _resolve_path_provenance(path: str, verify_cache: dict | None = None) -> str:
+    owned = False
+    package: str | None = None
     try:
-        if _is_dpkg_owned(path):
-            return "sudo_installed"
+        owned, package = _dpkg_ownership(path)
     except Exception as exc:
         logger.warning("_resolve_path_provenance: dpkg check failed: %s", exc)
+
+    if owned:
+        # Spec #306 integrity re-check: a dpkg-owned file whose content no
+        # longer matches its package has lost its trust and must surface —
+        # fail-safe (never fabricate the alarm) is the default in
+        # _path_integrity_broken itself.
+        try:
+            if _path_integrity_broken(path, package, verify_cache):
+                return "integrity_broken"
+        except Exception as exc:
+            logger.warning("_resolve_path_provenance: integrity check failed: %s", exc)
+        return "sudo_installed"
 
     try:
         roots = _get_operator_repo_roots()
@@ -479,6 +719,7 @@ def resolve_provenance(
     systemd_unit: str | None = None,
     docker_snapshot: list[dict] | None = None,
     package: str | None = None,
+    verify_cache: dict | None = None,
 ) -> str:
     """Resolve an artifact to an authorization tier. NEVER raises.
 
@@ -492,10 +733,16 @@ def resolve_provenance(
     MOST ONCE per batch and reuse it across many port artifacts (DOD-24),
     instead of resolve_provenance re-fetching it once per call.
 
+    `verify_cache` mirrors `docker_snapshot`'s exact contract for the Spec
+    #306 integrity re-check: `None` means "compute fresh, no cross-call
+    memoization"; a caller-supplied dict is memoized into (keyed by package
+    name), so repeated calls for different files owned by the SAME package
+    within one batch cost at most one `dpkg --verify` subprocess invocation.
+
     Args:
         path: a file path (or a cwd used as a proxy path for a non-file
-            artifact) to resolve via dpkg ownership / operator_repo_roots /
-            trust-event corroboration (Spec #305).
+            artifact) to resolve via dpkg ownership / integrity / operator_
+            repo_roots / trust-event corroboration (Spec #305, #306).
         port: a port number to resolve via docker-published-ports / own-UID
             listener (own-UID additionally requires a secondary identity —
             Spec #305 own-UID narrowing).
@@ -509,9 +756,12 @@ def resolve_provenance(
         package: a package name (NOT a path) to resolve via trust-event
             corroboration against a dpkg_install trust_events subject
             (Spec #305 — new, additive axis).
+        verify_cache: an optional dict memoizing `dpkg --verify` stdout by
+            package name, for the path axis's integrity re-check (Spec #306).
 
     Returns:
-        "sudo_installed", "operator_authorized", or "none". Never raises.
+        "sudo_installed", "operator_authorized", "integrity_broken", or
+        "none". Never raises.
     """
     try:
         if systemd_unit is not None:
@@ -524,7 +774,7 @@ def resolve_provenance(
             )
 
         if path is not None:
-            return _resolve_path_provenance(str(path))
+            return _resolve_path_provenance(str(path), verify_cache=verify_cache)
 
         if package is not None:
             return _resolve_package_provenance(str(package))

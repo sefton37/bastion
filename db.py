@@ -53,6 +53,7 @@ SETTINGS_DEFAULTS = {
     "last_digested_finding_id": "0",
     "operator_repo_roots": "[]",                  # JSON array of operator-owned repo root paths; used by provenance.resolve_provenance for path containment (Spec #302). Empty by default — does NOT implicitly authorize $HOME.
     "authtap_collector_interval_seconds": "300",  # authtap.py collect_authorization_events cadence (Spec #305, trust engine Phase 2)
+    "trust_event_max_age_days": "90",             # bounded trust decay window (Spec #306, trust engine Phase 3) — a trust_event older than this no longer corroborates
 }
 
 

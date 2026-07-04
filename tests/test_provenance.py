@@ -24,11 +24,28 @@ DoD coverage (Phase 2, Spec #305 — new):
   test_resolve_provenance_trust_event_subject_prefix_lookalike_is_none              -> DOD-19 (adversarial)
   test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none       -> DOD-22 (adversarial)
 
+DoD coverage (Phase 3, Spec #306 — new: integrity re-check + bounded trust decay):
+  test_resolve_provenance_dpkg_owned_file_md5_mismatch_is_integrity_broken               -> DOD-10
+  test_resolve_provenance_conffile_md5_mismatch_stays_sudo_installed                     -> DOD-11 (adversarial)
+  test_resolve_provenance_dpkg_verify_subprocess_error_keeps_sudo_installed              -> DOD-12 (adversarial)
+  test_resolve_provenance_dpkg_verify_missing_line_keeps_sudo_installed                  -> DOD-13 (adversarial)
+  test_resolve_provenance_dpkg_verify_unchecked_marker_keeps_sudo_installed               -> DOD-14 (adversarial)
+  test_resolve_provenance_other_file_same_package_mismatch_does_not_flip_target           -> DOD-15 (adversarial)
+  test_resolve_provenance_verify_cache_reused_across_calls_same_invocation               -> DOD-16 (performance)
+  test_resolve_provenance_trust_event_within_max_age_corroborates                        -> DOD-17 (decay)
+  test_resolve_provenance_trust_event_older_than_max_age_does_not_corroborate             -> DOD-18 (adversarial, decay)
+  test_resolve_provenance_trust_event_unparseable_timestamp_does_not_corroborate          -> DOD-19 (adversarial, decay)
+  test_resolve_provenance_own_uid_secondary_identity_stale_trust_event_does_not_corroborate -> DOD-19B (adversarial, 3rd call site)
+
 All tests MUST FAIL before provenance.py exists (ModuleNotFoundError), or —
 for the Phase 2 tests — before db.py creates the trust_events table
 (sqlite3.OperationalError: no such table) or before resolve_provenance
 implements the new `package` param / trust-event corroboration / own-UID
-secondary-identity narrowing described below.
+secondary-identity narrowing described below. The Phase 3 tests MUST FAIL
+before the new "integrity_broken" tier, the `verify_cache` parameter, and
+trust-event-corroboration decay are implemented (either a plain assertion
+failure on tier/count, or a TypeError from the not-yet-existing
+`verify_cache` keyword — both are the expected pre-implementation red state).
 
 API CONTRACT this test file establishes for provenance.py (TDD: tests define
 the interface the implementer builds against):
@@ -78,6 +95,7 @@ import os
 import subprocess
 import sqlite3
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -112,6 +130,8 @@ def _make_run_mock(
     *,
     dpkg_stdout: bytes = b"",
     dpkg_rc: int = 1,
+    dpkg_verify_stdout: bytes = b"",
+    dpkg_verify_rc: int = 0,
     systemctl_system_stdout: bytes = b"FragmentPath=\n",
     systemctl_system_rc: int = 1,
     systemctl_user_stdout: bytes = b"FragmentPath=\n",
@@ -131,9 +151,21 @@ def _make_run_mock(
     Returns bytes stdout, matching this codebase's existing subprocess
     convention (collector.snapshot_docker_published_ports,
     analyzer._get_prompt_template_version).
+
+    Spec #306 (flagged decision #6): `dpkg --verify` is matched BEFORE the
+    generic `"dpkg"` branch (which would otherwise also match `dpkg -S`), via
+    a distinct `dpkg_verify_stdout`/`dpkg_verify_rc` pair, so a test can
+    control the ownership-resolution (`dpkg -S`) and integrity-check
+    (`dpkg --verify`) signals independently. Default dpkg_verify_rc=0 /
+    dpkg_verify_stdout=b"" mirrors the live-grounded "clean, no problem
+    lines" case (Spec #306 §4 grounding) so a test that doesn't care about
+    integrity is unaffected by the new check.
     """
     def _run(cmd, *args, **kwargs):
         cmd_str = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+        if "--verify" in cmd_str:
+            return subprocess.CompletedProcess(
+                cmd, dpkg_verify_rc, stdout=dpkg_verify_stdout, stderr=b"")
         if "dpkg" in cmd_str:
             return subprocess.CompletedProcess(
                 cmd, dpkg_rc, stdout=dpkg_stdout, stderr=b"")
@@ -730,4 +762,388 @@ def test_resolve_provenance_trust_event_subject_prefix_lookalike_is_none(
         f"trust_event subject '/usr/local/bin/foo') resolved {result!r}; "
         "trust-event corroboration must be EXACT match only, never "
         "prefix/substring."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #306 (trust-engine Phase 3) — integrity re-check ("integrity_broken"
+# tier) + bounded trust decay on the trust-event corroboration axis.
+#
+# Timestamp helpers below produce the TWO real log-sourced formats named in
+# the spec: a naive dpkg.log-style "YYYY-MM-DD HH:MM:SS" string, and an
+# offset-aware ISO-8601-with-microseconds auth.log-style string. Both must
+# parse via datetime.fromisoformat (Python 3.12, this repo's .venv).
+# ---------------------------------------------------------------------------
+
+def _naive_timestamp_days_ago(days: float) -> str:
+    """A dpkg.log-style naive 'YYYY-MM-DD HH:MM:SS' timestamp `days` ago."""
+    return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _aware_timestamp_days_ago(days: float) -> str:
+    """An auth.log-style offset-aware ISO-8601 timestamp (with microseconds)
+    `days` ago, e.g. '2026-07-04T00:05:02.001864-05:00'."""
+    return (datetime.now().astimezone() - timedelta(days=days)).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# DOD-10 — a dpkg-owned file whose `dpkg --verify` output shows a real md5
+# mismatch (3rd char '5') for the EXACT target path, and is NOT a conffile,
+# resolves the new "integrity_broken" tier.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_dpkg_owned_file_md5_mismatch_is_integrity_broken():
+    """A dpkg-owned file whose `dpkg --verify <pkg>` output reports a definite
+    md5 mismatch for the exact target path (non-conffile) resolves the NEW
+    'integrity_broken' tier — the classic implant/tamper signal (Spec #306).
+
+    DoD trace: DOD-10.
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(
+        dpkg_stdout=b"somepkg: /the/target/path\n", dpkg_rc=0,
+        dpkg_verify_stdout=b"??5?????? /the/target/path\n", dpkg_verify_rc=1,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/the/target/path")
+    assert result == "integrity_broken", (
+        f"dpkg-owned path /the/target/path with a real md5-mismatch verify "
+        f"line resolved {result!r}, expected 'integrity_broken'."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-11 — ADVERSARIAL: a conffile (marker 'c') md5 mismatch is a legitimate
+# operator edit, NOT tamper — must stay sudo_installed.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_conffile_md5_mismatch_stays_sudo_installed():
+    """A conffile (marked 'c' in the verify output) with an md5 mismatch is
+    an operator-edited config file, not tamper — resolve_provenance must
+    NOT flip it to 'integrity_broken' (Spec #306 hard false-positive guard).
+
+    DoD trace: DOD-11 (adversarial).
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(
+        dpkg_stdout=b"somepkg: /etc/thing\n", dpkg_rc=0,
+        dpkg_verify_stdout=b"??5?????? c /etc/thing\n", dpkg_verify_rc=1,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/etc/thing")
+    assert result == "sudo_installed", (
+        f"conffile /etc/thing with an md5 mismatch (marker 'c') resolved "
+        f"{result!r}, expected 'sudo_installed' — a legitimately "
+        "operator-edited config file must NOT be fabricated into "
+        "'integrity_broken'."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-12 — ADVERSARIAL, FAIL-SAFE: dpkg --verify subprocess error keeps
+# sudo_installed (never fabricate integrity_broken on ambiguity).
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_dpkg_verify_subprocess_error_keeps_sudo_installed():
+    """If `dpkg --verify` raises (binary missing, permission error, etc), the
+    fail-safe direction is to KEEP 'sudo_installed' — never fabricate
+    'integrity_broken' from an errored/unknown verify result (Spec #306).
+
+    DoD trace: DOD-12 (adversarial, fail-safe).
+    """
+    provenance = _import_provenance()
+    base_run = _make_run_mock(dpkg_stdout=b"somepkg: /the/path\n", dpkg_rc=0)
+
+    def _raising_verify_run(cmd, *args, **kwargs):
+        cmd_str = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+        if "--verify" in cmd_str:
+            raise OSError("simulated: dpkg --verify failed")
+        return base_run(cmd, *args, **kwargs)
+
+    with mock.patch("subprocess.run", side_effect=_raising_verify_run):
+        try:
+            result = provenance.resolve_provenance(path="/the/path")
+        except Exception as exc:  # noqa: BLE001 — this IS the property under test
+            pytest.fail(
+                f"resolve_provenance raised {exc!r} when dpkg --verify "
+                "errored; it must NEVER raise."
+            )
+    assert result == "sudo_installed", (
+        f"dpkg-owned path /the/path with an ERRORED dpkg --verify call "
+        f"resolved {result!r}, expected 'sudo_installed' (fail-safe: never "
+        "fabricate 'integrity_broken' from an unknown verify result)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-13 — ADVERSARIAL, FAIL-SAFE, grounded live shape: a 'missing' verify
+# line (permission-denied / absent) keeps sudo_installed.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_dpkg_verify_missing_line_keeps_sudo_installed():
+    """A `dpkg --verify` output line of the grounded 'missing ...' shape
+    (file absent/unreadable, e.g. permission-denied under an unprivileged
+    invocation) must NOT be read as a md5 mismatch — stays 'sudo_installed'.
+
+    DoD trace: DOD-13 (adversarial, fail-safe, grounded live shape).
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(
+        dpkg_stdout=b"somepkg: /the/path\n", dpkg_rc=0,
+        dpkg_verify_stdout=b"missing   /the/path\n", dpkg_verify_rc=0,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/the/path")
+    assert result == "sudo_installed", (
+        f"a 'missing' dpkg --verify line for /the/path resolved {result!r}, "
+        "expected 'sudo_installed' (fail-safe: a 'missing' line is not a "
+        "definite md5 mismatch)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-14 — ADVERSARIAL, FAIL-SAFE, grounded live shape: an all-'?' "could not
+# be checked" verify line keeps sudo_installed.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_dpkg_verify_unchecked_marker_keeps_sudo_installed():
+    """A `dpkg --verify` output line of the grounded all-'?' shape
+    ('?????????', "could not be checked" — common under an unprivileged
+    invocation, e.g. permission-denied reading a protected file) must NOT be
+    read as a md5 mismatch — stays 'sudo_installed'.
+
+    DoD trace: DOD-14 (adversarial, fail-safe, grounded live shape).
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(
+        dpkg_stdout=b"somepkg: /the/path\n", dpkg_rc=0,
+        dpkg_verify_stdout=b"????????? /the/path\n", dpkg_verify_rc=0,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/the/path")
+    assert result == "sudo_installed", (
+        f"an all-'?' (unchecked) dpkg --verify line for /the/path resolved "
+        f"{result!r}, expected 'sudo_installed' (fail-safe: '?????????' "
+        "means 'could not be checked', not a definite md5 mismatch)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-15 — ADVERSARIAL, target-file specificity: a mismatch line for a
+# DIFFERENT file owned by the SAME package must not flip the target file.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_other_file_same_package_mismatch_does_not_flip_target():
+    """A `dpkg --verify` output containing a real md5-mismatch line for a
+    DIFFERENT file owned by the same package — with the TARGET file's own
+    line absent/clean — must NOT flip the target file to 'integrity_broken'.
+    Only the exact target path's own line counts (Spec #306).
+
+    DoD trace: DOD-15 (adversarial, target-file specificity).
+    """
+    provenance = _import_provenance()
+    fake_run = _make_run_mock(
+        dpkg_stdout=b"samepkg: /the/target/path\n", dpkg_rc=0,
+        dpkg_verify_stdout=b"??5?????? /other/file/entirely\n", dpkg_verify_rc=1,
+    )
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/the/target/path")
+    assert result == "sudo_installed", (
+        f"target path /the/target/path resolved {result!r} even though the "
+        "only md5-mismatch line in dpkg --verify output was for a DIFFERENT "
+        "file (/other/file/entirely) in the same package; expected "
+        "'sudo_installed' — a mismatch for a different file must never flip "
+        "an unrelated target."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-16 — performance: verify_cache reused across resolve_provenance calls
+# for different files owned by the SAME package within one invocation.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_verify_cache_reused_across_calls_same_invocation():
+    """A caller-supplied `verify_cache` dict, shared across two
+    resolve_provenance calls for two DIFFERENT files owned by the SAME
+    package, results in AT MOST ONE `dpkg --verify` subprocess invocation —
+    mirroring the existing `docker_snapshot` parameter's caching contract
+    (Spec #306).
+
+    DoD trace: DOD-16 (behavior, performance/caching). Fails pre-implementation
+    with a TypeError (resolve_provenance has no `verify_cache` keyword yet).
+    """
+    provenance = _import_provenance()
+    verify_call_count = [0]
+
+    def _run(cmd, *args, **kwargs):
+        cmd_str = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+        if "--verify" in cmd_str:
+            verify_call_count[0] += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        if "dpkg" in cmd_str:
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=b"samepkg: /usr/bin/foo1\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"not mocked")
+
+    verify_cache: dict = {}
+    with mock.patch("subprocess.run", side_effect=_run):
+        result1 = provenance.resolve_provenance(
+            path="/usr/bin/foo1", verify_cache=verify_cache)
+        result2 = provenance.resolve_provenance(
+            path="/usr/bin/foo2", verify_cache=verify_cache)
+
+    assert result1 == "sudo_installed", f"result1={result1!r}, expected 'sudo_installed'"
+    assert result2 == "sudo_installed", f"result2={result2!r}, expected 'sudo_installed'"
+    assert verify_call_count[0] <= 1, (
+        f"dpkg --verify was invoked {verify_call_count[0]} times for two "
+        "different files owned by the SAME package, sharing one verify_cache "
+        "dict across two resolve_provenance calls; expected <=1 (memoized by "
+        "package name)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-17 — decay: a trust_event within the max-age window still corroborates.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_trust_event_within_max_age_corroborates(
+    tmp_path, monkeypatch
+):
+    """A sudo_command trust_event whose authorized_at is well within
+    trust_event_max_age_days (~1 day ago, naive dpkg.log-style timestamp
+    format) still corroborates — the path resolves operator_authorized
+    (Spec #306 bounded trust decay, positive/pass-through path).
+
+    DoD trace: DOD-17 (behavior, decay).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    fresh_ts = _naive_timestamp_days_ago(1)
+    _seed_trust_event(
+        tmp_path, kind="sudo_command", subject="/usr/local/bin/fresh-tool",
+        authorized_at=fresh_ts,
+    )
+
+    fake_run = _make_run_mock(dpkg_rc=1)  # NOT dpkg-owned
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/usr/local/bin/fresh-tool")
+    assert result == "operator_authorized", (
+        f"path '/usr/local/bin/fresh-tool' with a sudo_command trust_event "
+        f"authorized_at={fresh_ts!r} (~1 day ago, well within the default "
+        f"90-day window) resolved {result!r}, expected 'operator_authorized'."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-18 — ADVERSARIAL, decay: a trust_event older than the max-age window no
+# longer corroborates.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_trust_event_older_than_max_age_does_not_corroborate(
+    tmp_path, monkeypatch
+):
+    """A sudo_command trust_event whose authorized_at is well OLDER than
+    trust_event_max_age_days (~200 days ago, offset-aware auth.log-style
+    ISO-8601 timestamp format) no longer corroborates — the path resolves
+    'none', not 'operator_authorized' (Spec #306 bounded trust decay: an
+    ancient authorization event must not confer trust forever).
+
+    DoD trace: DOD-18 (behavior, adversarial, decay).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    stale_ts = _aware_timestamp_days_ago(200)
+    _seed_trust_event(
+        tmp_path, kind="sudo_command", subject="/usr/local/bin/stale-tool",
+        authorized_at=stale_ts,
+    )
+
+    fake_run = _make_run_mock(dpkg_rc=1)  # NOT dpkg-owned
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/usr/local/bin/stale-tool")
+    assert result == "none", (
+        f"path '/usr/local/bin/stale-tool' with a sudo_command trust_event "
+        f"authorized_at={stale_ts!r} (~200 days ago, older than the default "
+        f"90-day window) resolved {result!r}, expected 'none' — an aged-out "
+        "trust_event must NOT corroborate; it must be re-authorized to count "
+        "again."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-19 — ADVERSARIAL, FAIL-SAFE decay: an unparseable authorized_at value
+# does not corroborate.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_trust_event_unparseable_timestamp_does_not_corroborate(
+    tmp_path, monkeypatch
+):
+    """A sudo_command trust_event whose authorized_at value is garbage /
+    unparseable must NOT corroborate — fail-safe is to withhold trust on
+    ambiguity, the mirror image of the integrity check's "withhold the alarm
+    on ambiguity" (Spec #306).
+
+    DoD trace: DOD-19 (behavior, adversarial, fail-safe decay).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    _seed_trust_event(
+        tmp_path, kind="sudo_command", subject="/usr/local/bin/garbage-ts-tool",
+        authorized_at="garbage",
+    )
+
+    fake_run = _make_run_mock(dpkg_rc=1)  # NOT dpkg-owned
+    with mock.patch("subprocess.run", side_effect=fake_run):
+        result = provenance.resolve_provenance(path="/usr/local/bin/garbage-ts-tool")
+    assert result == "none", (
+        f"path '/usr/local/bin/garbage-ts-tool' with an UNPARSEABLE "
+        f"authorized_at ('garbage') resolved {result!r}, expected 'none' — "
+        "an unparseable timestamp must be treated as NOT fresh (fail-safe: "
+        "withhold trust on ambiguity)."
+    )
+
+
+# ---------------------------------------------------------------------------
+# DOD-19B — ADVERSARIAL, decay: closes the 3rd (least-visible)
+# _trust_event_matches call site — own-UID secondary-identity corroboration
+# (Spec #305) must ALSO decay, not just the path/package axes.
+# ---------------------------------------------------------------------------
+
+def test_resolve_provenance_own_uid_secondary_identity_stale_trust_event_does_not_corroborate(
+    tmp_path, monkeypatch
+):
+    """An own-UID listener whose ONLY secondary identity is a STALE
+    sudo_command trust_event (older than trust_event_max_age_days) must
+    resolve 'none', not 'operator_authorized' — mechanically proving that
+    decay reaches the 3rd, easiest-to-miss `_trust_event_matches` call site
+    (`_own_uid_secondary_identity`, Spec #305), not just the path/package
+    axes (Spec #306 flagged decision #8 / spec §7 adversarial self-check).
+
+    DoD trace: DOD-19B.
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    exe_path = "/opt/mystery/unpackaged-binary"
+    stale_ts = _naive_timestamp_days_ago(200)
+    _seed_trust_event(
+        tmp_path, kind="sudo_command", subject=exe_path, authorized_at=stale_ts,
+    )
+
+    fake_run = _make_run_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1, dpkg_rc=1,
+    )
+    fake_readlink = _make_readlink_mock({"/proc/4242/exe": exe_path})
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink):
+        result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="0.0.0.0")
+    assert result == "none", (
+        f"own-UID listener on port 8642/tcp whose ONLY secondary identity is "
+        f"a STALE sudo_command trust_event (authorized_at={stale_ts!r}, "
+        f"~200 days ago) resolved {result!r}, expected 'none' — decay must "
+        "reach the own-UID secondary-identity call site too, not just the "
+        "path/package axes."
     )

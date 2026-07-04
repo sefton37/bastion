@@ -299,3 +299,22 @@ def test_findings_has_all_seven_output_cols(tmp_path):
             f"findings table is missing '{col}' column. "
             f"All 7 output fields required by DOD-34: {seven_cols}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Spec #306 (trust engine Phase 3) — trust_event_max_age_days setting default
+# ---------------------------------------------------------------------------
+
+def test_settings_defaults_includes_trust_event_max_age_days():
+    """db.SETTINGS_DEFAULTS includes 'trust_event_max_age_days' == '90'
+    (Spec #306 trust engine Phase 3 — bounded trust decay window: a
+    trust_event older than this many days no longer corroborates).
+
+    DoD trace: DOD-7, DOD-22.
+    """
+    db = _import_db()
+    assert db.SETTINGS_DEFAULTS.get("trust_event_max_age_days") == "90", (
+        f"SETTINGS_DEFAULTS['trust_event_max_age_days'] = "
+        f"{db.SETTINGS_DEFAULTS.get('trust_event_max_age_days')!r}, "
+        "expected '90'."
+    )

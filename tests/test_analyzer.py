@@ -1806,3 +1806,116 @@ def test_observation_grounding_neutralizes_ungrounded_file_path(tmp_archive_db):
         f"Neutralized observation text missing 'neutralized' keyword. "
         f"Got: {result['observation']!r}."
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec #306 (trust engine Phase 3) — integrity re-check surfaces through the
+# gate unchanged (no code change required, DOD-26 pins the suppression
+# tuples) + per-invocation dpkg --verify caching threaded through
+# build_analyze_payload -> _ai_activity_provenance_suppressed -> resolve_
+# provenance(verify_cache=...).
+# ---------------------------------------------------------------------------
+
+def test_build_analyze_payload_keeps_ai_activity_with_integrity_broken_provenance():
+    """An ai_activity artifact whose provenance resolves to the NEW
+    'integrity_broken' tier (Spec #306) is KEPT/surfaced — not suppressed.
+
+    'integrity_broken' is not in either suppression tuple by construction
+    (DOD-26 pins both tuples at exactly their current 2-element form) — a
+    dpkg-owned binary that was trusted but has since been tampered with must
+    surface as the highest-signal finding it is, not be silently swallowed
+    the way a plain 'sudo_installed' artifact would be.
+
+    DoD trace: DOD-20 (composition, gate surfaces).
+    """
+    analyzer = _import_analyzer()
+    tampered_path = str(Path.home() / "usr-like" / "tampered-binary")
+    event = {
+        'source': 'ai_activity',
+        'data': json.dumps({
+            'tool_name': 'Bash',
+            'target_type': 'file_path',
+            'target_value': tampered_path,
+            'cwd': str(Path.home()),
+            'cloud_mcp_egress': 0,
+            'secrets_path': 0,
+            'subagent_spawn': 0,
+            'network_command': 1,
+        }),
+    }
+    fake_resolve = lambda *a, **kw: "integrity_broken"
+    with _patch_resolve_provenance(analyzer, fake_resolve):
+        result = analyzer.build_analyze_payload([event])
+    assert len(result) == 1, (
+        f"ai_activity artifact resolving 'integrity_broken' was suppressed; "
+        f"expected it to be KEPT (integrity_broken is not in either "
+        f"suppression tuple by construction). result={result}"
+    )
+    assert 'tampered-binary' in str(result[0]), (
+        f"Kept event does not contain the expected artifact. result={result}"
+    )
+
+
+def test_build_analyze_payload_caches_dpkg_verify_per_package_per_invocation():
+    """dpkg --verify <pkg> is invoked AT MOST ONCE per package, per
+    build_analyze_payload invocation, even when multiple ai_activity
+    artifacts resolve to DIFFERENT files owned by the SAME package (Spec
+    #306 per-invocation verify caching, mirrors the existing
+    docker-snapshot-once pattern).
+
+    Uses the REAL provenance.resolve_provenance (NOT mocked via
+    _patch_resolve_provenance) with subprocess.run mocked at the dpkg
+    boundary, so this proves the actual verify_cache wiring through
+    build_analyze_payload -> _ai_activity_provenance_suppressed ->
+    resolve_provenance(verify_cache=...) — not just a faked tier.
+
+    DoD trace: DOD-21 (composition, performance). Fails pre-implementation
+    (verify_call_count stays 0 — no integrity check exists yet to invoke
+    `dpkg --verify` at all — never reaching 1).
+    """
+    analyzer = _import_analyzer()
+
+    events = []
+    for tool_name in ("toolA", "toolB", "toolC"):
+        target_path = f"/usr/bin/{tool_name}"
+        events.append({
+            'source': 'ai_activity',
+            'data': json.dumps({
+                'tool_name': 'Read',
+                'target_type': 'file_path',
+                'target_value': target_path,
+                'cwd': '/home/example',
+                'cloud_mcp_egress': 0,
+                'secrets_path': 1,
+                'subagent_spawn': 0,
+                'network_command': 0,
+            }),
+        })
+
+    verify_call_count = [0]
+
+    def _counting_run(cmd, *args, **kwargs):
+        cmd_str = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+        if "--verify" in cmd_str:
+            verify_call_count[0] += 1
+            return subprocess.CompletedProcess(cmd, 0, stdout=b"", stderr=b"")
+        if "dpkg" in cmd_str:
+            # Every artifact's file resolves to the SAME owning package.
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=b"samepkg: /usr/bin/toolA\n", stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"not mocked")
+
+    with unittest.mock.patch('subprocess.run', side_effect=_counting_run):
+        result = analyzer.build_analyze_payload(events)
+
+    assert result == [], (
+        f"expected all 3 artifacts suppressed (dpkg-owned, sudo_installed, "
+        f"clean verify); result={result}"
+    )
+    assert verify_call_count[0] == 1, (
+        f"dpkg --verify was invoked {verify_call_count[0]} times for 3 "
+        f"ai_activity artifacts owned by the SAME package in one "
+        f"build_analyze_payload invocation; expected EXACTLY 1 "
+        f"(per-invocation caching keyed by package name — Spec #306 "
+        f"verify_cache)."
+    )

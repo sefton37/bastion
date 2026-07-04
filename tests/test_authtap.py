@@ -63,6 +63,7 @@ Parser contract (unit-level, no DB / no file I/O):
 import os
 import sqlite3
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -482,3 +483,131 @@ def test_collect_authorization_events_never_raises_on_missing_logs(tmp_bastion_d
 
     assert isinstance(n, int), f"Expected int, got {type(n)}: {n!r}"
     assert n == 0, f"Expected 0 events from nonexistent log files, got {n}."
+
+
+# ---------------------------------------------------------------------------
+# Spec #306 (trust engine Phase 3) — prune_aged_trust_events (optional,
+# bounded housekeeping; not wired to any scheduler in this spec).
+# ---------------------------------------------------------------------------
+
+def _naive_days_ago(days: float) -> str:
+    """A dpkg.log-style naive 'YYYY-MM-DD HH:MM:SS' timestamp `days` ago."""
+    return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _aware_days_ago(days: float) -> str:
+    """An auth.log-style offset-aware ISO-8601 timestamp (with microseconds)
+    `days` ago."""
+    return (datetime.now().astimezone() - timedelta(days=days)).isoformat()
+
+
+def _insert_trust_event(
+    db_path: Path, kind: str, subject: str, authorized_at: str,
+    source_file: str = "/var/log/auth.log",
+) -> None:
+    """Insert one trust_events row directly via SQL (bypasses the collector,
+    same seeding style as test_provenance.py's _seed_trust_event)."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT OR IGNORE INTO trust_events(kind, subject, authorized_at, source_file) "
+        "VALUES (?, ?, ?, ?)",
+        (kind, subject, authorized_at, source_file),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_prune_aged_trust_events_removes_rows_older_than_window(tmp_bastion_db):
+    """prune_aged_trust_events deletes only rows whose authorized_at is
+    STRICTLY older than max_age_days; a fresh row in the same table survives.
+
+    DoD trace: DOD-23. Fails pre-implementation: AttributeError
+    (authtap.prune_aged_trust_events does not exist yet).
+    """
+    authtap = _import_authtap()
+
+    old_ts = _aware_days_ago(200)
+    fresh_ts = _naive_days_ago(1)
+    _insert_trust_event(
+        tmp_bastion_db, "sudo_command", "/usr/local/bin/old-tool", old_ts,
+    )
+    _insert_trust_event(
+        tmp_bastion_db, "dpkg_install", "fresh-package", fresh_ts,
+    )
+
+    deleted = authtap.prune_aged_trust_events(tmp_bastion_db, max_age_days=90)
+
+    assert deleted == 1, (
+        f"prune_aged_trust_events(max_age_days=90) deleted {deleted} rows; "
+        "expected exactly 1 (the ~200-day-old row)."
+    )
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    subjects = {r[0] for r in conn.execute("SELECT subject FROM trust_events").fetchall()}
+    conn.close()
+
+    assert "/usr/local/bin/old-tool" not in subjects, (
+        f"the aged-out row (subject='/usr/local/bin/old-tool') was not "
+        f"pruned; remaining subjects: {subjects!r}"
+    )
+    assert "fresh-package" in subjects, (
+        f"the fresh row (subject='fresh-package') was incorrectly pruned; "
+        f"remaining subjects: {subjects!r}"
+    )
+
+
+def test_prune_aged_trust_events_keeps_fresh_rows(tmp_bastion_db):
+    """ADVERSARIAL: rows well within the max-age window are NOT deleted by
+    prune_aged_trust_events, regardless of timestamp format (naive
+    dpkg.log-style vs offset-aware auth.log-style).
+
+    DoD trace: DOD-24 (adversarial, optional housekeeping). Fails
+    pre-implementation: AttributeError.
+    """
+    authtap = _import_authtap()
+
+    fresh_ts_naive = _naive_days_ago(1)
+    fresh_ts_aware = _aware_days_ago(5)
+    _insert_trust_event(
+        tmp_bastion_db, "sudo_command", "/usr/local/bin/fresh-a", fresh_ts_naive,
+    )
+    _insert_trust_event(
+        tmp_bastion_db, "dpkg_install", "fresh-pkg-b", fresh_ts_aware,
+    )
+
+    deleted = authtap.prune_aged_trust_events(tmp_bastion_db, max_age_days=90)
+
+    assert deleted == 0, (
+        f"prune_aged_trust_events(max_age_days=90) deleted {deleted} rows; "
+        "expected 0 — both seeded rows are well within the 90-day window."
+    )
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    count = conn.execute("SELECT COUNT(*) FROM trust_events").fetchone()[0]
+    conn.close()
+    assert count == 2, (
+        f"expected both fresh rows to survive prune_aged_trust_events, "
+        f"found {count} remaining row(s)."
+    )
+
+
+def test_prune_aged_trust_events_never_raises_on_db_error(tmp_path):
+    """prune_aged_trust_events NEVER raises, even against a nonexistent db
+    path (missing parent directory, no trust_events table) — returns an int.
+
+    DoD trace: DOD-25 (resilience, optional housekeeping). Fails
+    pre-implementation: AttributeError.
+    """
+    authtap = _import_authtap()
+
+    bad_db_path = tmp_path / "does-not-exist" / "bastion.db"
+    try:
+        result = authtap.prune_aged_trust_events(bad_db_path, max_age_days=90)
+    except Exception as exc:  # noqa: BLE001 — this IS the property under test
+        pytest.fail(
+            f"prune_aged_trust_events raised {exc!r} for a nonexistent db "
+            "path; it must NEVER raise."
+        )
+    assert isinstance(result, int), (
+        f"prune_aged_trust_events returned {type(result)}, expected int: {result!r}"
+    )
