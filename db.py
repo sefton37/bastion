@@ -42,7 +42,7 @@ SETTINGS_DEFAULTS = {
     "trivy_collector_interval_seconds": "86400",
     "remote_collector_enabled": "0",              # disabled by default (DOD-255-9)
     "remote_collector_host": "",                  # e.g. "winhost"
-    "remote_collector_url": "",                   # e.g. "http://100.64.0.2:5009/spool"
+    "remote_collector_url": "",                   # e.g. "http://<remote-host>:5009/spool"
     "remote_collector_token": "",                 # shared secret; set via DB, never in tracked files
     "remote_collector_interval_seconds": "300",   # pull every 5 min
     "remote_collector_targets": "[]",             # JSON array of {host,url,token} dicts; overrides single-host when non-empty (Spec #271)
@@ -175,6 +175,24 @@ def init_archive_db(archive_db: Path) -> None:
     conn.commit()
     conn.close()
     logger.info("bastion-archive.db initialized at %s", archive_db)
+
+
+def get_connection(db_path: Path) -> sqlite3.Connection:
+    """Return a sqlite3 connection with PRAGMA busy_timeout=30000 set.
+
+    Shared helper (Spec #309) so every daemon.py call-site -- and any future
+    caller (collector.py/authtap.py, migrated in a follow-up spec) -- gets
+    the same busy-timeout fix by construction instead of re-deriving the
+    PRAGMA line. Large concurrent ingest batches trip SQLite's 5s default
+    busy timeout under concurrent writers; 30s gives WAL writers enough
+    headroom to serialize instead of raising "database is locked".
+
+    DOD-31: def get_connection
+    DOD-32/34: sets PRAGMA busy_timeout=30000
+    """
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("PRAGMA busy_timeout=30000")
+    return conn
 
 
 def get_setting(key: str, default: str | None = None, db_path: Path | None = None) -> str | None:

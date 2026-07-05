@@ -318,3 +318,34 @@ def test_settings_defaults_includes_trust_event_max_age_days():
         f"{db.SETTINGS_DEFAULTS.get('trust_event_max_age_days')!r}, "
         "expected '90'."
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec #309 (HTTP ingest hardening + tap-drain hardening) — get_connection()
+# ---------------------------------------------------------------------------
+
+def test_get_connection_sets_busy_timeout(tmp_path):
+    """db.get_connection(path) returns a connection with PRAGMA busy_timeout=30000.
+
+    DoD trace: DOD-31/DOD-32/DOD-34 (Spec #309). Large concurrent ingest
+    batches currently trip SQLite's 5s default busy timeout under concurrent
+    writers; the new shared get_connection() helper must set a 30s timeout
+    on every connection it hands out, so daemon.py's own call-sites (and any
+    future caller) inherit the fix by construction rather than re-deriving
+    the PRAGMA line.
+
+    Fails pre-implementation: AttributeError (db.get_connection does not
+    exist yet).
+    """
+    db = _import_db()
+    db_path = tmp_path / "busy-timeout-test.db"
+
+    conn = db.get_connection(db_path)
+    row = conn.execute("PRAGMA busy_timeout").fetchone()
+    conn.close()
+
+    assert row == (30000,), (
+        f"PRAGMA busy_timeout returned {row!r}, expected (30000,). "
+        "db.get_connection() must set PRAGMA busy_timeout=30000 on every "
+        "connection it returns."
+    )

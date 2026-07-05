@@ -25,19 +25,19 @@ import argparse
 import logging
 import os
 import signal
-import sqlite3
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
 from flask import Flask, jsonify, request
-from flask_cors import CORS
 from prometheus_client import CollectorRegistry, Gauge, generate_latest, CONTENT_TYPE_LATEST
 
+import classify
 import db as _db
 import collector as _collector
 import analyzer as _analyzer
@@ -63,7 +63,47 @@ _TAP_SPOOL_PATH: Path = Path(
         str(Path.home() / ".bastion-queue" / "tap.jsonl"),
     )
 )
-_tap_wm: int = 0  # byte-offset watermark into _TAP_SPOOL_PATH (tap_wm)
+# Bounded-read cap per drain tick, and a hard force-truncate ceiling for a
+# pathologically oversized spool (Spec #309, DOD-26/28).
+_TAP_MAX_DRAIN_BYTES = 8_000_000
+_TAP_FORCE_TRUNCATE_BYTES = 50_000_000
+
+# Watermark (byte offset into _TAP_SPOOL_PATH) -- persisted in bastion.db's
+# settings table under key 'tap_wm' so it survives a daemon restart
+# (Spec #309, DOD-27). Read once at import time; _persist_tap_watermark()
+# below keeps the DB copy in sync on every successful drain tick.
+_tap_wm: int = int(_db.get_setting("tap_wm", "0", BASTION_DB) or "0")
+
+# ---------------------------------------------------------------------------
+# POST /findings hardening constants (Spec #309, red-team remediation 1/N)
+# ---------------------------------------------------------------------------
+_FINDINGS_TOKEN_PATH: Path = Path(
+    os.environ.get(
+        "BASTION_FINDINGS_TOKEN_PATH",
+        str(Path.home() / ".bastion-queue" / "findings.token"),
+    )
+)
+
+# Loopback-only Host-header allowlist -- Werkzeug does not validate the Host
+# header by default, which permits DNS-rebinding attacks (DOD-11/12).
+_ALLOWED_HOSTS = {"127.0.0.1:5007", "localhost:5007"}
+_ALLOWED_ORIGINS = {f"http://{h}" for h in _ALLOWED_HOSTS} | {
+    f"https://{h}" for h in _ALLOWED_HOSTS
+}
+
+# Ingest caps on POST /findings -- values mirror remote_collector.py's
+# existing _MAX_BATCH_EVENTS/_MAX_DATA_LEN/_MAX_EVENT_TYPE_LEN so the local
+# HTTP ingest surface enforces the same limits the remote pull path already
+# does (DOD-18/19/20).
+_FINDINGS_MAX_BATCH_EVENTS = 500
+_FINDINGS_MAX_DATA_LEN = 4096
+_FINDINGS_MAX_EVENT_TYPE_LEN = 64
+
+# Reserved source names a caller must never be able to forge on POST
+# /findings -- these are written only by the daemon's own local collector
+# jobs (or, for the remote:* prefix, only by the outbound remote-pull job)
+# (DOD-21/22).
+_RESERVED_SOURCE_PREFIXES = ("port_map_collector", "ai_activity", "ai_activity_rt", "trivy")
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -97,7 +137,83 @@ _scheduler = BackgroundScheduler(
 # Flask application
 # ---------------------------------------------------------------------------
 app = Flask(__name__)
-CORS(app)
+# DOD-17: reject any body over 1,000,000 bytes with 413 before it is buffered.
+app.config["MAX_CONTENT_LENGTH"] = 1_000_000
+# NOTE: no cross-origin support library wired in here -- no browser client
+# for this daemon exists (Spec #309, red-team finding #2). The removed
+# Flask-CORS dependency reflected the caller's Origin by default, which is
+# exactly what test_no_cors_header_reflected closes off.
+
+
+@app.before_request
+def _enforce_allowed_host():
+    """Reject any request whose Host header is not in _ALLOWED_HOSTS (DOD-11/12).
+
+    Werkzeug does not validate the Host header by default, which permits
+    DNS-rebinding: a page served from an attacker-controlled domain can
+    resolve to 127.0.0.1 and issue same-origin-looking requests to this
+    daemon. Applies globally, to every route.
+    """
+    host = request.headers.get("Host", "")
+    if host not in _ALLOWED_HOSTS:
+        return jsonify({"error": "invalid host"}), 400
+
+
+def _load_findings_token() -> str:
+    """Read the POST /findings shared-secret token file.
+
+    Returns "" on any error (missing file, permission denied, etc.) -- a
+    fail-closed input to remote_collector.validate_remote_token, which
+    itself refuses to authenticate against an empty expected value
+    (DOD-7: no token file configured means every request is rejected,
+    even one presenting a plausible-looking token).
+
+    The token is never hardcoded here and never committed: it lives in a
+    0600 file the operator creates and manages, mirroring _TAP_SPOOL_PATH's
+    own ~/.bastion-queue/ convention (already .gitignore'd).
+    """
+    try:
+        return _FINDINGS_TOKEN_PATH.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _is_cross_origin_request() -> bool:
+    """True if this request's Origin or Referer identifies a page other than this daemon.
+
+    DOD-13: even a correctly-tokened POST /findings must be rejected if it
+    carries an Origin/Referer that isn't this daemon itself -- defeats a
+    same-host malicious page that stole or guessed the token.
+    """
+    origin = request.headers.get("Origin")
+    if origin and origin not in _ALLOWED_ORIGINS:
+        return True
+
+    referer = request.headers.get("Referer")
+    if referer:
+        parsed = urlsplit(referer)
+        referer_origin = f"{parsed.scheme}://{parsed.netloc}"
+        if referer_origin not in _ALLOWED_ORIGINS:
+            return True
+
+    return False
+
+
+def _is_reserved_source(source) -> bool:
+    """True if a caller-supplied source impersonates a reserved collector or the remote-pull channel.
+
+    DOD-21/22: a same-host caller must not be able to forge
+    source='trivy'/'ai_activity'/'ai_activity_rt'/'port_map_collector' rows
+    (reserved for this daemon's own local collector jobs) or
+    source='remote:<host>' rows (reserved for the outbound remote-pull job).
+    """
+    # Post-audit (Spec #309): a non-string source is never a valid reserved
+    # source; normalize case + surrounding whitespace so 'Trivy' / ' trivy ' /
+    # 'Remote:<host>' cannot bypass the reserved-namespace block.
+    if not isinstance(source, str):
+        return False
+    normalized = source.strip().lower()
+    return normalized in _RESERVED_SOURCE_PREFIXES or normalized.startswith("remote:")
 
 # ---------------------------------------------------------------------------
 # Prometheus metrics — all bastion_ prefixed (DOD-15)
@@ -143,7 +259,7 @@ def metrics():
 
     # Update gauges from DBs
     try:
-        conn = sqlite3.connect(str(BASTION_DB))
+        conn = _db.get_connection(BASTION_DB)
         n_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         conn.close()
         _gauge_events_total.set(n_events)
@@ -151,7 +267,7 @@ def metrics():
         logger.warning("metrics: bastion.db read failed: %s", exc)
 
     try:
-        conn = sqlite3.connect(str(ARCHIVE_DB))
+        conn = _db.get_connection(ARCHIVE_DB)
         n_findings = conn.execute("SELECT COUNT(*) FROM findings").fetchone()[0]
         conn.close()
         _gauge_findings_total.set(n_findings)
@@ -170,33 +286,77 @@ def metrics():
 def findings():
     """Accept event payload and store in events table.
 
-    DOD-19: endpoint receives payload from writer.py
+    Hardened per Spec #309 (red-team remediation 1/N):
+      1. Authenticated via X-Bastion-Token, checked BEFORE any body parsing
+         (DOD-4: a missing token + malformed body -> 401, never 400).
+      2. Cross-origin Origin/Referer rejected even with a correct token
+         (DOD-13).
+      3. Content-Type must be application/json (415) and body must be
+         <= MAX_CONTENT_LENGTH (413) -- both enforced by plain
+         request.get_json() + app.config["MAX_CONTENT_LENGTH"] (DOD-16/17).
+      4. Batch clamped to _FINDINGS_MAX_BATCH_EVENTS, each item's serialized
+         data clamped to _FINDINGS_MAX_DATA_LEN (DOD-19/20).
+      5. Caller-supplied reserved/remote:* sources are dropped, not honored
+         -- the rest of a mixed batch still inserts (DOD-21/22).
+
+    DOD-19 (original): endpoint receives payload from writer.py
     """
-    body = request.get_json(force=True, silent=True)
+    # --- 1. Auth FIRST, before any body access (DOD-4) ---
+    provided_token = request.headers.get("X-Bastion-Token", "")
+    expected_token = _load_findings_token()
+    if not _remote_collector.validate_remote_token(provided_token, expected_token):
+        return jsonify({"error": "unauthorized"}), 401
+
+    # --- 2. Cross-origin rejection (DOD-13) ---
+    if _is_cross_origin_request():
+        return jsonify({"error": "cross-origin request rejected"}), 403
+
+    # --- 3. Content-Type + size (415/413 auto-raised by Werkzeug) ---
+    body = request.get_json()
     if body is None:
         return jsonify({"error": "malformed JSON"}), 400
     if not isinstance(body, list):
         return jsonify({"error": "payload must be a JSON array"}), 400
 
+    # --- 4. Batch cap (DOD-19) ---
+    if len(body) > _FINDINGS_MAX_BATCH_EVENTS:
+        body = body[:_FINDINGS_MAX_BATCH_EVENTS]
+
     import json as _json
     written = 0
+    conn = None
     try:
-        conn = sqlite3.connect(str(BASTION_DB))
+        conn = _db.get_connection(BASTION_DB)
         conn.execute("PRAGMA journal_mode=WAL")
         for item in body:
-            data = _json.dumps(item)
-            source = item.get("source", "writer") if isinstance(item, dict) else "writer"
-            event_type = item.get("event_type", "finding") if isinstance(item, dict) else "finding"
-            conn.execute(
-                "INSERT INTO events(source, event_type, data) VALUES (?, ?, ?)",
-                (source, event_type, data),
-            )
-            written += 1
+            # Per-item fault isolation (Spec #309 post-audit): one malformed
+            # item (non-string source, unserializable data, ...) is SKIPPED,
+            # never fatal to the batch — the mixed-batch contract (spec §3).
+            try:
+                source = item.get("source", "writer") if isinstance(item, dict) else "writer"
+                # --- 5. Reserved-source guard (DOD-21/22) -- skip, don't 400.
+                # A non-string source is malformed/forged -> skip; the guard
+                # normalizes case+whitespace so no variant bypasses it.
+                if not isinstance(source, str) or _is_reserved_source(source):
+                    continue
+                event_type = item.get("event_type", "finding") if isinstance(item, dict) else "finding"
+                event_type = str(event_type)[:_FINDINGS_MAX_EVENT_TYPE_LEN]
+                data = _json.dumps(item)[:_FINDINGS_MAX_DATA_LEN]  # DOD-20
+                conn.execute(
+                    "INSERT INTO events(source, event_type, data) VALUES (?, ?, ?)",
+                    (source, event_type, data),
+                )
+                written += 1
+            except Exception as item_exc:
+                logger.warning("findings: skipped malformed item: %s", item_exc)
+                continue
         conn.commit()
-        conn.close()
     except Exception as exc:
         logger.error("findings: DB write failed: %s", exc)
         return jsonify({"error": "internal error"}), 500
+    finally:
+        if conn is not None:
+            conn.close()
 
     return jsonify({"written": written})
 
@@ -421,7 +581,7 @@ def _analyze_job() -> None:
         last_id = int(last_id_str or "0")
 
         # Fetch ALL unanalyzed events (no LIMIT — we advance past all of them)
-        conn = sqlite3.connect(str(BASTION_DB))
+        conn = _db.get_connection(BASTION_DB)
         rows = conn.execute(
             """
             SELECT id, source, event_type, data, collected_at
@@ -458,7 +618,7 @@ def _analyze_job() -> None:
         # Advance watermark past ALL events regardless of what we analyze —
         # this prevents re-processing on the next cycle (see docstring).
         def _advance_watermark(max_id: int, n_total: int) -> None:
-            c = sqlite3.connect(str(BASTION_DB))
+            c = _db.get_connection(BASTION_DB)
             c.execute("PRAGMA journal_mode=WAL")
             c.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('last_analyzed_event_id', ?)",
@@ -487,7 +647,7 @@ def _analyze_job() -> None:
             per_artifact.extend(_explode_artifact(artifact))
 
         # Open archive DB connection for dedup checks
-        arc_conn = sqlite3.connect(str(ARCHIVE_DB))
+        arc_conn = _db.get_connection(ARCHIVE_DB)
         arc_conn.execute("PRAGMA journal_mode=WAL")
 
         now_ts = datetime.now(timezone.utc).isoformat()
@@ -610,12 +770,79 @@ def _analyze_job() -> None:
 # Fires immediately on startup + every 10s (DOD-16, DOD-17, DOD-18, DOD-27)
 # ---------------------------------------------------------------------------
 
+# Maps a spool record's tool_name to the tool_input key classify_tool_event
+# reads for that tool's dispatch branch (see classify.classify_tool_event).
+# The tap spool (bastion-tap.py) stores only tool_name + the already-derived
+# target_type/target_value -- never the raw tool_input dict (privacy: no raw
+# command/file-path payload beyond what classify_tool_event itself derives).
+# This lets _tap_drain_job reconstruct a minimal surrogate tool_input from
+# target_value alone, so it can genuinely RECOMPUTE the four risk flags
+# rather than merely re-reporting the spool line's own values (DOD-25).
+_TOOL_INPUT_KEY_BY_TOOL = {
+    "Bash": "command",
+    "Read": "file_path",
+    "Write": "file_path",
+    "Edit": "file_path",
+    "Agent": "subagent_type",
+    "Task": "subagent_type",
+    "TaskCreate": "subagent_type",
+    "WebFetch": "url",
+    "WebSearch": "query",
+}
+
+
+def _reconstruct_tool_input(tool_name: str, target_value: str) -> dict:
+    """Build a surrogate tool_input dict from a spool record's tool_name/target_value.
+
+    classify_tool_event dispatches on tool_name and reads a specific key out
+    of tool_input (e.g. "command" for Bash). Since the spool never stores
+    the raw tool_input, this reconstructs just enough of it for
+    classify_tool_event to recompute target_type/target_value/flags purely
+    from the spool's own target_value string.
+    """
+    key = _TOOL_INPUT_KEY_BY_TOOL.get(tool_name)
+    if key is None:
+        return {}
+    return {key: target_value}
+
+
+def _persist_tap_watermark(offset: int) -> None:
+    """Persist the tap-drain byte-offset watermark to settings key 'tap_wm'.
+
+    Read back at import time (see the _tap_wm module-level init above) so
+    the watermark survives a daemon restart instead of resuming from 0 and
+    re-ingesting already-drained lines (DOD-27).
+    """
+    conn = _db.get_connection(BASTION_DB)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('tap_wm', ?)",
+        (str(offset),),
+    )
+    conn.commit()
+    conn.close()
+
+
 def _tap_drain_job() -> None:
     """APScheduler job: drain bastion-tap.py spool into bastion.db.
 
     Reads new JSONL lines from _TAP_SPOOL_PATH starting at the _tap_wm
-    byte-offset watermark, inserts each valid line into the events table
-    with source='ai_activity_rt', then advances the watermark.
+    byte-offset watermark, RECOMPUTES the four risk flags for each line via
+    classify.classify_tool_event (never trusting the spool line's own
+    self-reported flags), inserts each valid line into the events table
+    with source='ai_activity_rt', then advances and persists the watermark.
+
+    Hardened per Spec #309 (red-team remediation 1/N):
+      - Bounded read: at most _TAP_MAX_DRAIN_BYTES per tick, and only
+        COMPLETE lines are processed -- a trailing partial line (the read
+        may be cut off mid-line at the byte cap) is retried next tick
+        (DOD-26/28).
+      - A pathologically oversized spool (> _TAP_FORCE_TRUNCATE_BYTES) is
+        force-truncated rather than fully read (DOD-26/28).
+      - The watermark is persisted to settings (key 'tap_wm') on every
+        successful tick, so it survives a daemon restart (DOD-27).
+      - The spool file is chmod 0600 and its parent dir 0700 on every tick,
+        since it is written by a separate hook process (DOD-29).
 
     Interval: <= 10 s (DOD-18). Fail-silent on missing spool (pre-first-hook
     invocation) so the daemon starts cleanly before any hook fires.
@@ -624,7 +851,10 @@ def _tap_drain_job() -> None:
     DOD-17: _TAP_SPOOL_PATH referenced in this function
     DOD-18: IntervalTrigger(seconds=10) in the scheduler registration below
     DOD-19: inserts rows with source='ai_activity_rt'
-    DOD-27: _tap_wm watermark variable advanced after successful DB write
+    DOD-25: recomputes risk flags via classify.classify_tool_event
+    DOD-26/28: bounded read + force-truncate
+    DOD-27: watermark persisted in settings (tap_wm), survives restart
+    DOD-29: spool chmod 0600 / parent dir chmod 0700
     """
     global _tap_wm
     import json as _json
@@ -634,15 +864,47 @@ def _tap_drain_job() -> None:
         return  # spool not created yet — no hook has fired
 
     try:
+        # Tighten permissions every tick — the spool is written by a
+        # separate hook process (bastion-tap.py) (DOD-29).
+        try:
+            spool.chmod(0o600)
+            spool.parent.chmod(0o700)
+        except OSError as exc:
+            logger.warning("_tap_drain_job: chmod failed: %s", exc)
+
+        spool_size = spool.stat().st_size
+
+        # Force-truncate a pathologically oversized spool (DOD-26/28).
+        if spool_size > _TAP_FORCE_TRUNCATE_BYTES:
+            logger.warning(
+                "_tap_drain_job: spool %d bytes exceeds force-truncate cap "
+                "%d bytes — truncating and resetting watermark",
+                spool_size, _TAP_FORCE_TRUNCATE_BYTES,
+            )
+            with spool.open("w", encoding="utf-8") as f:
+                f.write("")
+            _tap_wm = 0
+            _persist_tap_watermark(0)
+            return
+
         with spool.open("rb") as f:
             f.seek(_tap_wm)
-            raw = f.read()
-            new_offset = _tap_wm + len(raw)
+            raw = f.read(_TAP_MAX_DRAIN_BYTES)  # bounded read (DOD-26/28)
 
         if not raw:
             return  # nothing new since last drain
 
-        text = raw.decode("utf-8", errors="replace")
+        # Only complete lines are processed this tick — the bounded read may
+        # cut off mid-line at the byte cap; the trailing partial line is
+        # retried next tick (DOD-28).
+        last_newline = raw.rfind(b"\n")
+        if last_newline == -1:
+            return  # no complete line yet within this bounded chunk
+
+        complete_chunk = raw[: last_newline + 1]
+        new_offset = _tap_wm + len(complete_chunk)
+
+        text = complete_chunk.decode("utf-8", errors="replace")
         lines = text.split("\n")
 
         batch: list[tuple[str, str, str]] = []
@@ -652,12 +914,26 @@ def _tap_drain_job() -> None:
                 continue
             try:
                 data = _json.loads(line)
-                batch.append(("ai_activity_rt", "tool_use", _json.dumps(data)))
             except (ValueError, _json.JSONDecodeError):
                 continue  # skip malformed lines rather than fail the whole batch
 
+            # RECOMPUTE the four risk flags — never trust the spool line's
+            # own self-reported values (DOD-25).
+            tool_name = str(data.get("tool_name", ""))
+            target_value = str(data.get("target_value", ""))
+            tool_input = _reconstruct_tool_input(tool_name, target_value)
+            classification = classify.classify_tool_event(tool_name, tool_input)
+            data["target_type"] = classification["target_type"]
+            data["target_value"] = classification["target_value"]
+            data["cloud_mcp_egress"] = classification["cloud_mcp_egress"]
+            data["secrets_path"] = classification["secrets_path"]
+            data["subagent_spawn"] = classification["subagent_spawn"]
+            data["network_command"] = classification["network_command"]
+
+            batch.append(("ai_activity_rt", "tool_use", _json.dumps(data)))
+
         if batch:
-            conn = sqlite3.connect(str(BASTION_DB))
+            conn = _db.get_connection(BASTION_DB)
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executemany(
                 "INSERT INTO events(source, event_type, data) VALUES (?, ?, ?)",
@@ -669,18 +945,9 @@ def _tap_drain_job() -> None:
                 "_tap_drain_job: drained %d ai_activity_rt events from spool", len(batch)
             )
 
-        # Advance watermark past all consumed bytes (tap_wm DOD-27)
+        # Advance + persist watermark past all consumed bytes (DOD-27).
         _tap_wm = new_offset
-
-        # Compact spool if it has grown large: reset file and watermark to 0
-        if _tap_wm > 1_000_000:
-            try:
-                with spool.open("w", encoding="utf-8") as f:
-                    f.write("")
-                _tap_wm = 0
-                logger.info("_tap_drain_job: spool compacted (was >1MB)")
-            except OSError as exc:
-                logger.warning("_tap_drain_job: spool compact failed: %s", exc)
+        _persist_tap_watermark(new_offset)
 
     except Exception as exc:
         logger.error("_tap_drain_job: failed: %s", exc)
@@ -861,10 +1128,21 @@ def _run_server(flask_app, host: str, port: int) -> None:
 
     On shutdown: stop scheduler, stop HTTP server, sys.exit(0).
     DOD-16: exits 0 on SIGTERM.
+    DOD-30 (Spec #309, WSGI robustness): threaded=True so one slow client
+    cannot block other requests; a bounded per-connection socket read
+    timeout on the request handler prevents a stalled/slow-loris client
+    from wedging a worker thread indefinitely.
     """
     import werkzeug.serving
 
-    server = werkzeug.serving.make_server(host, port, flask_app)
+    class _TimeoutWSGIRequestHandler(werkzeug.serving.WSGIRequestHandler):
+        """Request handler with a bounded socket read timeout (DOD-30)."""
+
+        timeout = 30  # seconds
+
+    server = werkzeug.serving.make_server(
+        host, port, flask_app, threaded=True, request_handler=_TimeoutWSGIRequestHandler
+    )
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     logger.info("HTTP server started on %s:%d", host, port)
