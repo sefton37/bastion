@@ -546,7 +546,14 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                         "for port entry %r: %s", entry, exc,
                     )
             if flagged:
-                salient.append({"source": source, "diff": flagged})
+                # Spec #310, Design constraint D — additive bookkeeping only;
+                # threaded through by daemon._explode_artifact so the daemon
+                # can compute a per-event watermark without re-slicing events.
+                salient.append({
+                    "source": source,
+                    "diff": flagged,
+                    "_source_event_id": event.get("id"),
+                })
 
         elif source in ("ai_activity", "ai_activity_rt"):
             # ai_activity_rt (real-time tap) is treated identically to ai_activity
@@ -594,6 +601,11 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                         "build_analyze_payload: actor-chain enrichment failed "
                         "for ai_activity artifact: %s", exc,
                     )
+                # Spec #310, Design constraint D — additive bookkeeping key
+                # (leading underscore, mirrors _docker_snapshot_cache /
+                # _verify_cache's naming convention). Lets the daemon compute
+                # a per-event watermark without re-slicing the fetched batch.
+                data["_source_event_id"] = event.get("id")
                 salient.append(data)
 
         elif source == "trivy":
@@ -603,6 +615,7 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
             # collector. The data dict is appended directly so severity and all
             # other fields are accessible at the top level (not nested under "data").
             if isinstance(data, dict) and data.get("severity") in ("HIGH", "CRITICAL"):
+                data["_source_event_id"] = event.get("id")
                 salient.append(data)
 
         elif source.startswith("remote:"):
@@ -617,11 +630,16 @@ def build_analyze_payload(events: list[dict]) -> list[dict]:
                 "host": host,
                 "event_type": event.get("event_type", "remote_event"),
                 "data": data,
+                "_source_event_id": event.get("id"),
             })
 
         else:
             # Unknown sources pass through for forward compatibility
-            salient.append({"source": source, "data": data})
+            salient.append({
+                "source": source,
+                "data": data,
+                "_source_event_id": event.get("id"),
+            })
 
     return salient
 

@@ -19,6 +19,7 @@ All tests MUST FAIL before db.py exists (ModuleNotFoundError).
 
 import sqlite3
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -348,4 +349,168 @@ def test_get_connection_sets_busy_timeout(tmp_path):
         f"PRAGMA busy_timeout returned {row!r}, expected (30000,). "
         "db.get_connection() must set PRAGMA busy_timeout=30000 on every "
         "connection it returns."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #310 (analyzer detection-availability remediation 2/N) —
+# db.prune_aged_events -- mirrors test_authtap.py's test_prune_aged_trust_events_*
+# shape exactly (Design constraint E).
+# ---------------------------------------------------------------------------
+
+def _naive_utc_days_ago(days: float) -> str:
+    """A 'datetime(\\'now\\')'-style naive UTC timestamp `days` ago, matching
+    the events.collected_at column's own SQLite default idiom exactly (Spec
+    #310 Design constraint E: events.collected_at is always this single
+    naive format, never dual-format like trust_events.authorized_at)."""
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _insert_event_row(db_path, collected_at: str) -> int:
+    """Insert one events row with an explicit collected_at timestamp
+    (overriding the table's own datetime('now') default) and return its
+    assigned AUTOINCREMENT id."""
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT INTO events(source, event_type, data, collected_at) VALUES (?, ?, ?, ?)",
+        ("port_map_collector", "port_snapshot", "{}", collected_at),
+    )
+    conn.commit()
+    row_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    conn.close()
+    return row_id
+
+
+def _set_last_analyzed_event_id(db_path, event_id: int) -> None:
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        "INSERT OR REPLACE INTO settings(key, value) VALUES ('last_analyzed_event_id', ?)",
+        (str(event_id),),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_prune_aged_events_deletes_aged_and_analyzed(tmp_path):
+    """A row whose id is BELOW the last_analyzed_event_id watermark (i.e.
+    already analyzed) AND whose collected_at is older than the retention
+    window is deleted; the returned count matches the count deleted.
+
+    DoD trace: DOD-12. Fails pre-implementation: AttributeError
+    (db.prune_aged_events does not exist yet).
+    """
+    db = _import_db()
+    db_path = tmp_path / "bastion.db"
+    db.init_bastion_db(db_path)
+
+    old_row_id = _insert_event_row(db_path, _naive_utc_days_ago(200))
+    _set_last_analyzed_event_id(db_path, old_row_id + 1)  # id < watermark -> analyzed
+
+    deleted = db.prune_aged_events(db_path, max_age_days=30)
+
+    assert deleted == 1, (
+        f"prune_aged_events(max_age_days=30) deleted {deleted} rows; "
+        "expected exactly 1 (the ~200-day-old, already-analyzed row)."
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    remaining = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE id=?", (old_row_id,)
+    ).fetchone()[0]
+    conn.close()
+    assert remaining == 0, (
+        f"Expected the aged+analyzed row (id={old_row_id}) to be deleted; "
+        f"it is still present."
+    )
+
+
+def test_prune_aged_events_keeps_unanalyzed_regardless_of_age(tmp_path):
+    """A row with id >= the watermark (i.e. NOT YET analyzed) but an
+    artificially ANCIENT collected_at MUST survive — the load-bearing safety
+    test for the hard constraint "retention DELETE only touches
+    already-analyzed rows, never un-analyzed."
+
+    DoD trace: DOD-13 (adversarial/load-bearing). Fails pre-implementation:
+    AttributeError.
+    """
+    db = _import_db()
+    db_path = tmp_path / "bastion.db"
+    db.init_bastion_db(db_path)
+
+    unanalyzed_row_id = _insert_event_row(db_path, _naive_utc_days_ago(400))
+    # last_analyzed_event_id defaults to '0' (never set) -> unanalyzed_row_id
+    # (>= 1) is >= the watermark, i.e. NOT yet analyzed.
+
+    deleted = db.prune_aged_events(db_path, max_age_days=30)
+
+    assert deleted == 0, (
+        f"prune_aged_events(max_age_days=30) deleted {deleted} rows; "
+        "expected 0 -- the seeded row has NOT been analyzed yet (id >= "
+        "watermark) and must survive regardless of its age."
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    remaining = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE id=?", (unanalyzed_row_id,)
+    ).fetchone()[0]
+    conn.close()
+    assert remaining == 1, (
+        f"Expected the un-analyzed row (id={unanalyzed_row_id}, 400 days old) "
+        "to survive prune_aged_events; it was deleted. Retention must NEVER "
+        "delete a row the analyzer has not yet finished with."
+    )
+
+
+def test_prune_aged_events_keeps_fresh_analyzed_rows(tmp_path):
+    """A row with id < the watermark (already analyzed) but a RECENT
+    collected_at survives -- mirrors test_prune_aged_trust_events_keeps_fresh_rows.
+
+    DoD trace: DOD-14. Fails pre-implementation: AttributeError.
+    """
+    db = _import_db()
+    db_path = tmp_path / "bastion.db"
+    db.init_bastion_db(db_path)
+
+    fresh_row_id = _insert_event_row(db_path, _naive_utc_days_ago(1))
+    _set_last_analyzed_event_id(db_path, fresh_row_id + 1)  # id < watermark -> analyzed
+
+    deleted = db.prune_aged_events(db_path, max_age_days=30)
+
+    assert deleted == 0, (
+        f"prune_aged_events(max_age_days=30) deleted {deleted} rows; "
+        "expected 0 -- the seeded row is analyzed but only 1 day old, well "
+        "within the 30-day retention window."
+    )
+
+    conn = sqlite3.connect(str(db_path))
+    remaining = conn.execute(
+        "SELECT COUNT(*) FROM events WHERE id=?", (fresh_row_id,)
+    ).fetchone()[0]
+    conn.close()
+    assert remaining == 1, (
+        f"Expected the fresh, analyzed row (id={fresh_row_id}, 1 day old) to "
+        "survive prune_aged_events; it was deleted."
+    )
+
+
+def test_prune_aged_events_never_raises_on_db_error(tmp_path):
+    """prune_aged_events NEVER raises, even against a nonexistent db path
+    (missing parent directory, no events/settings tables) -- returns 0.
+
+    DoD trace: DOD-15 (resilience). Fails pre-implementation: AttributeError.
+    """
+    db = _import_db()
+    bad_db_path = tmp_path / "does-not-exist" / "bastion.db"
+
+    try:
+        result = db.prune_aged_events(bad_db_path, max_age_days=30)
+    except Exception as exc:  # noqa: BLE001 -- this IS the property under test
+        pytest.fail(
+            f"prune_aged_events raised {exc!r} for a nonexistent db path; "
+            "it must NEVER raise."
+        )
+
+    assert result == 0, (
+        f"prune_aged_events returned {result!r} for a nonexistent db path; "
+        "expected 0."
     )

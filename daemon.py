@@ -519,8 +519,13 @@ def _explode_artifact(artifact: dict) -> list[dict]:
         diff = artifact.get("diff", [])
         if len(diff) <= 1:
             return [artifact]
-        # Split into one artifact per diff entry
-        return [{"source": source, "diff": [entry]} for entry in diff]
+        # Split into one artifact per diff entry. Each sub-artifact carries
+        # the parent's _source_event_id (Spec #310, Design constraint D) so
+        # the watermark can be computed per-originating-event downstream.
+        return [
+            {"source": source, "diff": [entry], "_source_event_id": artifact.get("_source_event_id")}
+            for entry in diff
+        ]
 
     elif source.startswith("remote:"):
         # Explode remote port-map diffs into per-port artifacts (DOD-380-05).
@@ -533,12 +538,16 @@ def _explode_artifact(artifact: dict) -> list[dict]:
                 return [artifact]
             host = artifact.get("host") or source[len("remote:"):]
             event_type = artifact.get("event_type", "port_snapshot")
+            # Each sub-artifact carries the parent's _source_event_id (Spec
+            # #310, Design constraint D) -- the remote:* branch built fresh
+            # dicts here and previously dropped it.
             return [
                 {
                     "source": source,
                     "host": host,
                     "event_type": event_type,
                     "data": {"diff": [entry]},
+                    "_source_event_id": artifact.get("_source_event_id"),
                 }
                 for entry in diff
             ]
@@ -548,25 +557,82 @@ def _explode_artifact(artifact: dict) -> list[dict]:
         return [artifact]
 
 
+def _artifact_priority_rank(artifact: dict, key: str) -> int:
+    """Deterministic, non-LLM severity rank used ONLY to order the per-run
+    cap-selection loop in _analyze_job (Spec #310, Design constraint C).
+
+    NEVER changes the STORED finding severity -- that remains the LLM output
+    plus severity_rules.get_override_severity exactly as before this spec.
+    This function only decides which artifacts spend the bounded
+    PER_RUN_FINDING_CAP LLM calls first.
+
+    0 = analyze first (highest priority) ... 3 = shed last (lowest priority).
+
+      - port / remote-port artifacts (dedup key prefixed "port:" or
+        "remote:"): severity_rules.get_override_severity(key), mapped
+        critical/high -> 0, medium -> 1, low/baseline_ok -> 2; no override
+        (None) -> default rank 1 (medium) -- every port artifact reaching
+        this stage already has status != 'expected', i.e. already anomalous
+        by definition, so "no override" does not mean "benign."
+      - ai_activity / ai_activity_rt: rank 0 if secrets_path or
+        cloud_mcp_egress is 1; rank 1 if only subagent_spawn or
+        network_command is 1 (saliency already guarantees >= 1 flag set).
+      - trivy: rank 0 if severity == "CRITICAL", else 1 ("HIGH" -- the only
+        two values build_analyze_payload ever lets through).
+      - anything else (unknown/forward-compat passthrough sources): rank 3
+        (shed last-priority -- zero deterministic signal available).
+    """
+    source = artifact.get("source", "")
+
+    if source == "port_map_collector" or source.startswith("remote:"):
+        override = _severity_rules.get_override_severity(key)
+        if override in ("critical", "high"):
+            return 0
+        if override == "medium":
+            return 1
+        if override in ("low", "baseline_ok"):
+            return 2
+        return 1  # no override -- already anomalous by definition, default medium
+
+    if source in ("ai_activity", "ai_activity_rt") or (not source and "tool_name" in artifact):
+        if artifact.get("secrets_path") == 1 or artifact.get("cloud_mcp_egress") == 1:
+            return 0
+        return 1
+
+    if source == "trivy" or (not source and "cve_id" in artifact):
+        return 0 if artifact.get("severity") == "CRITICAL" else 1
+
+    return 3
+
+
 def _analyze_job() -> None:
     """APScheduler job: analyze unanalyzed events, emit ONE finding PER NEW artifact.
 
-    Fetches ALL events with id > last_analyzed_event_id.  Samples the first
-    _ANALYZE_SAMPLE_LIMIT for build_analyze_payload, then iterates salient
-    artifacts and emits one LLM call per NEW artifact (deduped via
-    flagged_artifacts in bastion-archive.db).
+    Chunked drain (Spec #310, Design constraints A/B): fetches a SQL-bounded
+    batch of AT MOST _ANALYZE_SAMPLE_LIMIT events (WHERE id > last_id ORDER BY
+    id ASC LIMIT _ANALYZE_SAMPLE_LIMIT, referenced by name here so tests can
+    monkeypatch it) -- every FETCHED row is examined by build_analyze_payload
+    in one single batched call, with NO further Python slice. Exploded
+    artifacts are then sorted by a deterministic, non-LLM severity rank
+    (_artifact_priority_rank) so the bounded PER_RUN_FINDING_CAP is spent on
+    the MOST severe artifacts first, not ascending-id order.
 
-    Watermark advancement strategy:
-      - Watermark advances past ALL fetched events regardless of how many
-        artifacts were analyzed.  This prevents event re-processing on the
-        next cycle, even for artifacts that were capped (PER_RUN_FINDING_CAP)
-        or already flagged (deduped).
-      - Rationale: deferred artifacts (beyond the cap) are already stored in
-        flagged_artifacts on the next run if they were seen before; truly new
-        artifacts beyond the cap will remain unanalyzed but will be seen next
-        run when they reappear as NEW events (or not at all if they have gone
-        away).  This avoids an infinite loop where a large spike keeps the
-        watermark from advancing.
+    Watermark computation (Spec #310, Design constraint A -- replaces the
+    prior "advance past ALL fetched events unconditionally" logic, the
+    confirmed red-team bug where an event could be marked "analyzed" without
+    ever having its artifact reach the LLM):
+      1. If any artifact's analysis errored this run: watermark stays at
+         last_id (unchanged existing error hold-back, Spec #286).
+      2. Elif any artifact was DEFERRED this run (its cap slot lost to a
+         higher-priority artifact): watermark = (the lowest deferred
+         artifact's originating event id) - 1, so that event -- and every
+         event at/after it -- is re-fetched and re-examined next cycle. A
+         deferred artifact's originating event must NEVER be marked
+         "analyzed."
+      3. Else (every fetched event was fully examined and every surviving
+         artifact reached a terminal state -- analyzed or deduped): watermark
+         = the max FETCHED event id (unchanged existing behavior for the
+         full-success case).
 
     DOD-44: analyze_events is called by the daemon.
     DOD-326-21: per_artifact test must pass.
@@ -580,7 +646,11 @@ def _analyze_job() -> None:
         last_id_str = _db.get_setting("last_analyzed_event_id", "0", BASTION_DB)
         last_id = int(last_id_str or "0")
 
-        # Fetch ALL unanalyzed events (no LIMIT — we advance past all of them)
+        # Chunked drain (Spec #310, Design constraints A/B): SQL-bounded
+        # fetch -- at most _ANALYZE_SAMPLE_LIMIT events. No post-fetch Python
+        # slice: every row returned here is examined by build_analyze_payload
+        # below, so an unbounded backlog drains across cycles instead of one
+        # jump straight to the newest fetched id.
         conn = _db.get_connection(BASTION_DB)
         rows = conn.execute(
             """
@@ -588,8 +658,9 @@ def _analyze_job() -> None:
             FROM events
             WHERE id > ?
             ORDER BY id ASC
+            LIMIT ?
             """,
-            (last_id,),
+            (last_id, _ANALYZE_SAMPLE_LIMIT),
         ).fetchall()
         conn.close()
 
@@ -609,42 +680,46 @@ def _analyze_job() -> None:
         ]
         max_event_id = all_events[-1]["id"]
 
-        # Sample for build_analyze_payload; watermark advances past ALL events
-        sample_events = all_events[:_ANALYZE_SAMPLE_LIMIT]
+        # Every FETCHED event is examined for saliency in ONE single batched
+        # call (Spec #310 anti-pattern note: calling build_analyze_payload
+        # once per event would reintroduce an N-shelled-out-call regression
+        # via its per-invocation docker-snapshot / dpkg-verify caches).
+        salient_events = _analyzer.build_analyze_payload(all_events)
 
-        # Filter to salient signals only — drop expected ports and clean AI-activity.
-        salient_events = _analyzer.build_analyze_payload(sample_events)
-
-        # Advance watermark past ALL events regardless of what we analyze —
-        # this prevents re-processing on the next cycle (see docstring).
-        def _advance_watermark(max_id: int, n_total: int) -> None:
+        def _advance_watermark(new_id: int, n_total: int) -> None:
             c = _db.get_connection(BASTION_DB)
             c.execute("PRAGMA journal_mode=WAL")
             c.execute(
                 "INSERT OR REPLACE INTO settings(key, value) VALUES ('last_analyzed_event_id', ?)",
-                (str(max_id),),
+                (str(new_id),),
             )
             c.commit()
             c.close()
             logger.info(
-                "_analyze_job: watermark advanced to %d (past %d events)",
-                max_id, n_total,
+                "_analyze_job: watermark advanced to %d (batch of %d fetched events)",
+                new_id, n_total,
             )
-
-        if not salient_events:
-            logger.debug("_analyze_job: no salient events in sample; skipping LLM call")
-            _advance_watermark(max_event_id, len(all_events))
-            return
 
         logger.info(
             "_analyze_job: %d new events (ids %d-%d); %d salient after build_analyze_payload",
             len(all_events), all_events[0]["id"], max_event_id, len(salient_events),
         )
 
-        # Explode multi-entry artifacts into one-per-entry for focused LLM calls
+        # Explode multi-entry artifacts into one-per-entry for focused LLM
+        # calls; every sub-artifact carries the originating event's id (Spec
+        # #310, Design constraint D) for the deferred-event bookkeeping below.
         per_artifact: list[dict] = []
         for artifact in salient_events:
             per_artifact.extend(_explode_artifact(artifact))
+
+        # Severity-ordered cap (Spec #310, Design constraint C): sort by a
+        # deterministic, non-LLM rank (0 = highest priority) BEFORE the
+        # dedup/cap loop below, so the bounded PER_RUN_FINDING_CAP is spent
+        # on the most severe artifacts first. list.sort() is stable, and
+        # per_artifact is already in ascending source-event-id order (built
+        # by iterating all_events/salient_events in ASC id order above), so
+        # ties keep their original id-ascending order automatically.
+        per_artifact.sort(key=lambda a: _artifact_priority_rank(a, _artifact_dedup_key(a)))
 
         # Open archive DB connection for dedup checks
         arc_conn = _db.get_connection(ARCHIVE_DB)
@@ -657,11 +732,17 @@ def _analyze_job() -> None:
         # this run, so the watermark can be held back rather than advanced
         # past an event that was never successfully analyzed.
         any_analysis_errored = False
+        # Spec #310: originating event ids of every artifact that lost the
+        # cap this run -- these events must NOT be marked "analyzed."
+        deferred_event_ids: set[int] = set()
 
         for artifact in per_artifact:
             key = _artifact_dedup_key(artifact)
+            source_event_id = artifact.get("_source_event_id")
 
-            # Check dedup store — skip artifacts already flagged
+            # Check dedup store — skip artifacts already flagged. A deduped
+            # artifact IS a terminal state regardless of the cap below — it
+            # does not defer its originating event.
             row = arc_conn.execute(
                 "SELECT finding_id FROM flagged_artifacts WHERE key=?", (key,)
             ).fetchone()
@@ -678,13 +759,18 @@ def _analyze_job() -> None:
                 continue
 
             if analyzed_count >= PER_RUN_FINDING_CAP:
-                # Cap exceeded — log and skip remaining new artifacts this run
+                # Cap reached — this artifact (and its originating event) is
+                # DEFERRED to the next run, never silently marked "analyzed"
+                # (Spec #310, Design constraint A — the confirmed red-team
+                # watermark bug this spec fixes).
+                if source_event_id is not None:
+                    deferred_event_ids.add(source_event_id)
                 logger.info(
-                    "_analyze_job: PER_RUN_FINDING_CAP=%d reached; "
-                    "deferring remaining new artifacts to next run",
-                    PER_RUN_FINDING_CAP,
+                    "_analyze_job: PER_RUN_FINDING_CAP=%d reached; deferring "
+                    "artifact (key=%s, source_event_id=%s) to next run",
+                    PER_RUN_FINDING_CAP, key, source_event_id,
                 )
-                break
+                continue
 
             # Deterministic severity override: check severity_rules BEFORE the
             # LLM call so the override can be passed in and applied before
@@ -741,16 +827,17 @@ def _analyze_job() -> None:
         arc_conn.close()
 
         logger.info(
-            "_analyze_job: run complete — %d new findings, %d deduped, %d total artifacts",
-            analyzed_count, deduped_count, len(per_artifact),
+            "_analyze_job: run complete — %d new findings, %d deduped, %d total artifacts, "
+            "%d deferred",
+            analyzed_count, deduped_count, len(per_artifact), len(deferred_event_ids),
         )
 
-        # Advance watermark past ALL events (not just the sample) — prevents
-        # re-analysis on the next run even for un-analyzed artifacts (see docstring).
-        # EXCEPT: if any artifact's analysis errored this run (Spec #286,
-        # 1b-iii), hold the watermark where it was so the errored event(s)
-        # are re-fetched and retried on the next 120s cycle instead of being
-        # silently skipped forever (the findings 3881-3888 outage defect).
+        # Watermark computation (Spec #310, Design constraint A, step 8):
+        #   1. any analysis errored this run -> hold at last_id (unchanged).
+        #   2. elif any artifact deferred -> min(deferred_event_ids) - 1, so
+        #      that event (and everything at/after it) is re-fetched next
+        #      cycle -- never silently marked "analyzed".
+        #   3. else -> max FETCHED event id (unchanged full-success case).
         if any_analysis_errored:
             logger.warning(
                 "_analyze_job: an artifact analysis errored this run — "
@@ -758,6 +845,15 @@ def _analyze_job() -> None:
                 "errored event(s) are retried next cycle",
                 last_id, max_event_id,
             )
+        elif deferred_event_ids:
+            new_watermark = min(deferred_event_ids) - 1
+            logger.info(
+                "_analyze_job: %d artifact(s) deferred this run (cap=%d) — "
+                "advancing watermark only to %d (not %d), so the deferred "
+                "event(s) are re-fetched and re-examined next cycle",
+                len(deferred_event_ids), PER_RUN_FINDING_CAP, new_watermark, max_event_id,
+            )
+            _advance_watermark(new_watermark, len(all_events))
         else:
             _advance_watermark(max_event_id, len(all_events))
 
@@ -1027,6 +1123,28 @@ def _trivy_collect_job() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Events-retention prune job (Spec #310) — bounds the unbounded `events`
+# table by deleting rows that are BOTH already-analyzed (id <
+# last_analyzed_event_id) AND older than events_retention_days. Mirrors
+# _trivy_collect_job's error-guarded shape; fires immediately on startup +
+# every events_prune_interval_seconds (default daily, like the Trivy job).
+# ---------------------------------------------------------------------------
+
+def _events_prune_job() -> None:
+    """APScheduler job: prune aged, already-analyzed rows from bastion.db's events table.
+
+    Calls db.prune_aged_events (Spec #310, Design constraint E), which never
+    raises and only ever deletes rows with id < last_analyzed_event_id AND
+    collected_at older than events_retention_days -- never an unanalyzed row.
+    """
+    try:
+        n = _db.prune_aged_events(BASTION_DB)
+        logger.info("_events_prune_job: pruned %d aged events row(s)", n)
+    except Exception as exc:
+        logger.error("_events_prune_job: failed: %s", exc)
+
+
+# ---------------------------------------------------------------------------
 # Remote collector pull job — polls configured remote host over Tailnet (DOD-255-4)
 # Fires every remote_collector_interval_seconds (default 300s).
 # DISABLED BY DEFAULT: remote_collector_enabled must be '1' to run.
@@ -1268,6 +1386,24 @@ def main() -> None:
     )
     logger.info(
         "Registered trivy_collect_job (interval=%ds, fires immediately)", trivy_interval
+    )
+
+    # Register events-retention prune job (Spec #310) — fires immediately +
+    # every events_prune_interval_seconds (default 86400s / daily), mirroring
+    # the Trivy collector job's daily cadence.
+    events_prune_interval = int(
+        _db.get_setting("events_prune_interval_seconds", "86400", BASTION_DB) or "86400"
+    )
+    _scheduler.add_job(
+        _events_prune_job,
+        trigger=IntervalTrigger(seconds=events_prune_interval),
+        id="events_prune_job",
+        name="Events retention prune",
+        replace_existing=True,
+        next_run_time=datetime.now(timezone.utc),
+    )
+    logger.info(
+        "Registered events_prune_job (interval=%ds, fires immediately)", events_prune_interval
     )
 
     # Register remote collector pull job — DISABLED BY DEFAULT (remote_collector_enabled=0)

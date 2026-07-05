@@ -19,6 +19,7 @@ Paths are env-overridable via BASTION_BASE_DIR.
 import logging
 import os
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -54,6 +55,8 @@ SETTINGS_DEFAULTS = {
     "operator_repo_roots": "[]",                  # JSON array of operator-owned repo root paths; used by provenance.resolve_provenance for path containment (Spec #302). Empty by default — does NOT implicitly authorize $HOME.
     "authtap_collector_interval_seconds": "300",  # authtap.py collect_authorization_events cadence (Spec #305, trust engine Phase 2)
     "trust_event_max_age_days": "90",             # bounded trust decay window (Spec #306, trust engine Phase 3) — a trust_event older than this no longer corroborates
+    "events_retention_days": "30",                # prune_aged_events retention window (Spec #310) — an already-analyzed events row older than this is deleted
+    "events_prune_interval_seconds": "86400",     # daemon._events_prune_job cadence (Spec #310), daily by default
 }
 
 
@@ -208,3 +211,97 @@ def get_setting(key: str, default: str | None = None, db_path: Path | None = Non
     except Exception as exc:
         logger.warning("get_setting(%r) failed: %s", key, exc)
         return default
+
+
+# ---------------------------------------------------------------------------
+# Events retention prune (Spec #310, Design constraint E) — mirrors
+# authtap.prune_aged_trust_events's shape (bounded, fail-safe, never raises).
+# Simpler than that function: events.collected_at always originates from the
+# single datetime('now') SQLite idiom (never dual-format like
+# trust_events.authorized_at), so no tz-aware/naive branching is needed -- a
+# plain SQL WHERE clause suffices.
+# ---------------------------------------------------------------------------
+
+def prune_aged_events(db_path, max_age_days: int | None = None) -> int:
+    """Delete `events` rows that are BOTH already-analyzed (id <
+    last_analyzed_event_id) AND older than `max_age_days` (default: the
+    `events_retention_days` setting, falling back to 30).
+
+    A row's "already analyzed" status is defined purely by
+    `id < last_analyzed_event_id` -- this function does not need its own
+    separate notion of "processed." Never deletes a row that has NOT yet
+    been analyzed, regardless of age -- the hard safety constraint this
+    function exists to uphold (Spec #310 hard constraint: retention DELETE
+    only touches already-analyzed rows, never un-analyzed).
+
+    Runs PRAGMA wal_checkpoint(TRUNCATE) after the delete to actually
+    reclaim disk (best-effort -- a checkpoint failure never changes the
+    returned count).
+
+    NEVER raises -- any error (missing db/parent dir, missing table, ...) is
+    caught; on any failure this returns 0 rather than propagating.
+
+    Args:
+        db_path: path to bastion.db.
+        max_age_days: override for the retention window; None reads the
+            `events_retention_days` setting from bastion.db (default '30').
+
+    Returns:
+        The count of events rows actually deleted (0 on any error).
+    """
+    if max_age_days is None:
+        try:
+            max_age_days = int(
+                get_setting("events_retention_days", default="30", db_path=db_path)
+            )
+        except Exception as exc:
+            logger.warning(
+                "prune_aged_events: could not read events_retention_days "
+                "setting, defaulting to 30: %s", exc,
+            )
+            max_age_days = 30
+
+    conn = None
+    deleted = 0
+    try:
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key='last_analyzed_event_id'"
+        ).fetchone()
+        watermark = int(row[0]) if row is not None else 0
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime(
+            "%Y-%m-%d %H:%M:%S"
+        )
+
+        cur = conn.execute(
+            "DELETE FROM events WHERE id < ? AND collected_at < ?",
+            (watermark, cutoff),
+        )
+        deleted = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+        conn.commit()
+    except Exception as exc:
+        logger.warning("prune_aged_events: delete failed for %s: %s", db_path, exc)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        return 0
+
+    # Best-effort disk reclaim -- a checkpoint failure never changes the
+    # already-committed delete count returned above.
+    try:
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception as exc:
+        logger.warning("prune_aged_events: wal_checkpoint failed for %s: %s", db_path, exc)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    logger.info(
+        "prune_aged_events: deleted %d aged+analyzed events row(s) from %s", deleted, db_path
+    )
+    return deleted
