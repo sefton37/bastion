@@ -37,6 +37,21 @@ DoD coverage (Phase 3, Spec #306 — new: integrity re-check + bounded trust dec
   test_resolve_provenance_trust_event_unparseable_timestamp_does_not_corroborate          -> DOD-19 (adversarial, decay)
   test_resolve_provenance_own_uid_secondary_identity_stale_trust_event_does_not_corroborate -> DOD-19B (adversarial, 3rd call site)
 
+DoD coverage (Spec #311 — trust-tap authenticity, own-UID interpreter
+narrowing; extends _own_uid_secondary_identity with a `bind_ip`-gated
+narrowing for interpreter executables):
+  test_own_uid_listener_nonloopback_bare_interpreter_is_none            -> DOD-12 (HARD CONSTRAINT, adversarial)
+  test_own_uid_listener_nonloopback_script_in_repo_root                 -> DOD-13 (differential counterweight)
+  test_own_uid_listener_loopback_stays_operator_authorized              -> DOD-14 (loopback carve-out)
+  test_resolve_provenance_own_uid_listener_is_operator_authorized       -> DOD-15 (Spec #305 continuity, REWRITTEN fixture)
+  test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none -> DOD-15 (Spec #305 continuity, fixture unaffected)
+
+Fails pre-implementation with an AssertionError (the OLD Spec #305
+mechanism still grants trust on the bare interpreter's own dpkg ownership,
+with no script-resolution narrowing at all) rather than an AttributeError —
+`_own_uid_secondary_identity` already exists; Spec #311 changes ITS
+BEHAVIOR, not its existence.
+
 All tests MUST FAIL before provenance.py exists (ModuleNotFoundError), or —
 for the Phase 2 tests — before db.py creates the trust_events table
 (sqlite3.OperationalError: no such table) or before resolve_provenance
@@ -273,13 +288,87 @@ def _make_readlink_mock(proc_exe_map: dict):
 
     def _fake_readlink(path, *args, **kwargs):
         key = str(path)
-        if "/proc/" in key and key.endswith("/exe"):
+        # /proc/<pid>/exe AND /proc/<pid>/cwd are both served from the map
+        # (the latter added for Spec #311 post-audit relative-cmdline anchoring);
+        # any other proc link not in the map raises FileNotFoundError (real /proc
+        # semantics when a PID cannot be introspected).
+        if "/proc/" in key and (key.endswith("/exe") or key.endswith("/cwd")):
             if key in proc_exe_map:
                 return proc_exe_map[key]
-            raise FileNotFoundError(f"simulated: no such proc exe link: {key}")
+            raise FileNotFoundError(f"simulated: no such proc link: {key}")
         return _real_readlink(path, *args, **kwargs)
 
     return _fake_readlink
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 helpers — own-UID interpreter narrowing. An own-UID listener's
+# /proc/<pid>/exe may be a recognized INTERPRETER (python/python3/perl/bash/
+# node/...); in that case the bare interpreter's own dpkg ownership must NOT
+# suffice on a non-loopback bind — the actually-invoked SCRIPT (resolved
+# from /proc/<pid>/cmdline) must independently resolve a secondary identity.
+# ---------------------------------------------------------------------------
+
+def _make_own_uid_subprocess_mock(
+    *, ss_stdout: bytes, ss_rc: int = 0,
+    dpkg_owned_paths: frozenset = frozenset(),
+    docker_rc: int = 1, docker_stdout: bytes = b"",
+):
+    """subprocess.run fake for own-UID interpreter-narrowing tests (Spec
+    #311): unlike `_make_run_mock`'s single canned `dpkg -S` response,
+    `dpkg -S <path>` here succeeds (rc=0, 'somepkg: <path>') ONLY when
+    <path> is EXACTLY one of `dpkg_owned_paths` — because these tests must
+    prove the INTERPRETER is dpkg-owned while the invoked SCRIPT is (or
+    isn't) independently dpkg-owned, which a single global canned response
+    cannot distinguish.
+    """
+    def _run(cmd, *args, **kwargs):
+        cmd_str = cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+        if "dpkg" in cmd_str and "-S" in cmd_str:
+            queried = cmd[-1] if isinstance(cmd, (list, tuple)) else cmd_str.split()[-1]
+            if queried in dpkg_owned_paths:
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=f"somepkg: {queried}\n".encode(), stderr=b"")
+            return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"")
+        if "docker" in cmd_str:
+            return subprocess.CompletedProcess(
+                cmd, docker_rc, stdout=docker_stdout, stderr=b"")
+        if cmd_str.strip().startswith("ss") or cmd_str.strip().split(" ")[0].endswith("ss"):
+            return subprocess.CompletedProcess(cmd, ss_rc, stdout=ss_stdout, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"not mocked")
+    return _run
+
+
+def _make_cmdline_read_bytes_mock(proc_cmdline_map: dict):
+    """Build a `pathlib.Path.read_bytes` replacement (assigned via
+    `mock.patch.object(Path, "read_bytes", new=...)` — NOT `side_effect=`,
+    so plain-function descriptor binding still passes `self` correctly) for
+    own-UID interpreter-script resolution tests (Spec #311). Intercepts
+    /proc/<pid>/cmdline reads per `proc_cmdline_map` (e.g. {"/proc/4242/
+    cmdline": b"python3\\x00/opt/script.py\\x00"}); any /proc/.../cmdline
+    path NOT in the map raises FileNotFoundError (matches real /proc
+    semantics for a PID that no longer exists). Any OTHER path is passed
+    through to the REAL Path.read_bytes so unrelated file reads elsewhere
+    (fixtures, etc.) are unaffected.
+
+    MECHANISM PINNED for this test file: the implementer's own-UID
+    interpreter-script resolution is expected to read /proc/<pid>/cmdline
+    via `Path(f"/proc/{pid}/cmdline").read_bytes()` — mirroring this same
+    module's EXISTING `port_listener_lineage` convention of
+    `Path(f"/proc/{pid}/stat").read_text(...)` for /proc reads (never a
+    bare `open()` call, for consistency with the rest of this file).
+    """
+    _real_read_bytes = Path.read_bytes
+
+    def _fake_read_bytes(self, *args, **kwargs):
+        key = str(self)
+        if "/proc/" in key and key.endswith("/cmdline"):
+            if key in proc_cmdline_map:
+                return proc_cmdline_map[key]
+            raise FileNotFoundError(f"simulated: no such proc cmdline: {key}")
+        return _real_read_bytes(self, *args, **kwargs)
+
+    return _fake_read_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -414,22 +503,25 @@ def test_resolve_provenance_docker_published_port_is_operator_authorized():
 def test_resolve_provenance_own_uid_listener_is_operator_authorized(tmp_path, monkeypatch):
     """A listening port whose unprivileged `ss -tlnp` output shows process
     info (users:(...)) — i.e. it belongs to the invoking user's own UID — is
-    operator_authorized ONLY when its PID->exe ALSO resolves a secondary
-    identity (here: dpkg-owned).
+    operator_authorized when its PID->exe ALSO resolves a secondary identity
+    (here: dpkg-owned).
 
-    REWRITTEN for Spec #305's own-UID narrowing: own-UID ownership ALONE is
-    no longer sufficient (security rationale — a raw backdoor listener bound
-    under the operator's own UID must not be waved through merely because it
-    happens to run as the operator). See
+    REWRITTEN FIXTURE for Spec #311's interpreter narrowing (same test name,
+    per the Spec #305 rewrite-in-place precedent this test itself set): the
+    exe is now a NON-INTERPRETER dpkg-owned binary (/usr/sbin/sshd, not
+    python/perl/bash/node/...), so Spec #311's new interpreter-only
+    narrowing does NOT apply here at all — this test keeps proving the
+    ORIGINAL Spec #305 mechanism (own-UID + bare dpkg-owned exe ->
+    operator_authorized) is unchanged for the non-interpreter case. See
+    test_own_uid_listener_nonloopback_bare_interpreter_is_none for the NEW
+    interpreter-specific narrowing this test does NOT exercise, and
     test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none
-    for the adversarial false-negative this rule closes, and DOD-23's
-    citation requirement in provenance.py. This is an intentional,
-    security-motivated behavior CHANGE, not a regression: same test name
-    (per the spec's explicit instruction), new fixture (a secondary identity
-    is now required for the assertion to hold).
+    for the adversarial false-negative Spec #305 closed.
 
     DoD trace: DOD-8 (Phase 1 axis, composition-checked) / DOD-21 (Phase 2,
-    rewritten fixture, Spec #305).
+    Spec #305) / DOD-15 (Phase 2 continuity, Spec #311 — proves the
+    interpreter narrowing is a genuine SUBSTITUTION, not an always-False
+    degenerate that would also vacuously satisfy DOD-12).
     """
     monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
     provenance = _import_provenance()
@@ -439,16 +531,16 @@ def test_resolve_provenance_own_uid_listener_is_operator_authorized(tmp_path, mo
     fake_run = _make_run_mock(
         ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1, dpkg_rc=0,
     )
-    fake_readlink = _make_readlink_mock({"/proc/4242/exe": "/usr/bin/python3.12"})
+    fake_readlink = _make_readlink_mock({"/proc/4242/exe": "/usr/sbin/sshd"})
     with mock.patch("subprocess.run", side_effect=fake_run), \
          mock.patch("os.readlink", side_effect=fake_readlink):
         result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="0.0.0.0")
     assert result == "operator_authorized", (
         f"own-UID listener on port 8642/tcp whose PID (4242) -> exe "
-        f"(/usr/bin/python3.12) is dpkg-owned (a real secondary identity) "
-        f"resolved {result!r}, expected 'operator_authorized' (Spec #305 "
-        "own-UID narrowing: UID ownership PLUS a real secondary identity IS "
-        "still authorized)."
+        f"(/usr/sbin/sshd, a NON-interpreter dpkg-owned binary) resolved "
+        f"{result!r}, expected 'operator_authorized' (Spec #305 own-UID "
+        "narrowing continues to hold for the non-interpreter case; Spec "
+        "#311's interpreter-only narrowing does not apply here)."
     )
 
 
@@ -468,6 +560,11 @@ def test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none(
     UID (no owning package, no repo, no sudo history) must no longer be
     waved through as operator_authorized merely because it happens to run
     as the operator's own UID.
+
+    UNAFFECTED by Spec #311's interpreter narrowing: this fixture's exe
+    (/opt/mystery/unpackaged-binary) is not a recognized interpreter
+    basename, so it was already 'none' via the ordinary bare-exe dpkg check
+    before Spec #311 — no fixture change needed here (see DOD-15).
 
     DoD trace: DOD-22 (safety, adversarial).
     """
@@ -492,6 +589,268 @@ def test_resolve_provenance_own_uid_listener_without_secondary_identity_is_none(
         f"resolved {result!r}, expected 'none' — own-UID ownership ALONE "
         "must no longer authorize (Spec #305 own-UID narrowing)."
     )
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 (trust-tap authenticity) — own-UID INTERPRETER narrowing.
+#
+# An own-UID listener whose /proc/<pid>/exe is a recognized interpreter
+# (python/python3/pythonX.Y/perl/bash/sh/dash/zsh/node/nodejs/ruby/php) must
+# NOT be granted trust on the bare interpreter's own dpkg ownership alone —
+# the actually-invoked SCRIPT (resolved from /proc/<pid>/cmdline) must
+# independently resolve a secondary identity (dpkg-owned, inside
+# operator_repo_roots, or trust-event-matched). This narrowing applies ONLY
+# to a NON-loopback-bound listener (reusing collector._classify_scope, not a
+# second loopback check) — a loopback-bound own-UID interpreter listener
+# keeps the unnarrowed Phase 2 (Spec #305) behavior.
+# ---------------------------------------------------------------------------
+
+def test_own_uid_listener_nonloopback_bare_interpreter_is_none(tmp_path, monkeypatch):
+    """HARD CONSTRAINT (Spec #311, closes red-team MEDIUM-3): an own-UID
+    listener bound to a NON-loopback address whose /proc/<pid>/exe is a
+    recognized INTERPRETER (python3) — itself dpkg-owned — must NO LONGER
+    resolve operator_authorized on the bare interpreter's own package trust
+    alone. The actually-invoked SCRIPT (resolved from /proc/<pid>/cmdline)
+    is NEITHER dpkg-owned, NOR inside any operator_repo_roots entry, NOR
+    matched by a trust_event — so the listener resolves 'none'. A scripted
+    backdoor running under a legitimately-installed interpreter must not
+    borrow the interpreter's own package trust merely because the
+    interpreter itself came from apt.
+
+    DoD trace: DOD-12 (HARD CONSTRAINT, adversarial).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+    import db as _db
+    _db.init_bastion_db(tmp_path / "bastion.db")  # isolated, empty trust_events/repo_roots
+
+    interpreter_exe = "/usr/bin/python3"
+    script_path = "/opt/mystery/unpackaged_script.py"
+    fake_run = _make_own_uid_subprocess_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1,
+        dpkg_owned_paths=frozenset({interpreter_exe}),  # interpreter IS dpkg-owned; script is NOT
+    )
+    fake_readlink = _make_readlink_mock({"/proc/4242/exe": interpreter_exe})
+    fake_cmdline = _make_cmdline_read_bytes_mock({
+        "/proc/4242/cmdline": ("python3\x00" + script_path + "\x00").encode("utf-8"),
+    })
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink), \
+         mock.patch.object(Path, "read_bytes", new=fake_cmdline):
+        result = provenance.resolve_provenance(
+            port=8642, proto="tcp", bind_ip="100.64.0.10",
+        )
+    assert result == "none", (
+        f"own-UID listener on a NON-loopback bind (100.64.0.10), PID 4242, "
+        f"exe={interpreter_exe!r} (an interpreter, dpkg-owned) invoking "
+        f"script {script_path!r} (dpkg-unowned, not in any "
+        f"operator_repo_roots entry, no trust_event) resolved {result!r}, "
+        "expected 'none' — the bare-dpkg-interpreter no longer grants "
+        "trust; the SCRIPT must independently resolve a secondary identity."
+    )
+
+
+def test_own_uid_listener_nonloopback_script_in_repo_root(tmp_path, monkeypatch):
+    """Counterweight to DOD-12 (differential, per the spec's DoD-semantics
+    note): the SAME non-loopback own-UID interpreter listener, but the
+    invoked SCRIPT (resolved from /proc/<pid>/cmdline) IS contained inside a
+    configured operator_repo_roots entry — resolves operator_authorized.
+    Proves the narrowing is a genuine SUBSTITUTION (bare interpreter ->
+    invoked script), not an always-False degenerate that would also
+    vacuously satisfy DOD-12.
+
+    DoD trace: DOD-13.
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    repo_root = tmp_path / "example-repo"
+    repo_root.mkdir()
+    _seed_operator_repo_roots(tmp_path, [repo_root])
+
+    interpreter_exe = "/usr/bin/python3"
+    script_path = str(repo_root / "tools" / "myscript.py")
+    (repo_root / "tools").mkdir(parents=True, exist_ok=True)
+    Path(script_path).write_text("# script\n")  # a REAL file (post-audit 2: script must exist on disk)
+    fake_run = _make_own_uid_subprocess_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1,
+        dpkg_owned_paths=frozenset({interpreter_exe}),
+    )
+    fake_readlink = _make_readlink_mock({"/proc/4242/exe": interpreter_exe})
+    fake_cmdline = _make_cmdline_read_bytes_mock({
+        "/proc/4242/cmdline": ("python3\x00" + script_path + "\x00").encode("utf-8"),
+    })
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink), \
+         mock.patch.object(Path, "read_bytes", new=fake_cmdline):
+        result = provenance.resolve_provenance(
+            port=8642, proto="tcp", bind_ip="100.64.0.10",
+        )
+    assert result == "operator_authorized", (
+        f"own-UID listener on a NON-loopback bind, PID 4242, exe="
+        f"{interpreter_exe!r} (an interpreter) invoking script "
+        f"{script_path!r} (INSIDE a configured operator_repo_roots entry "
+        f"{repo_root!r}) resolved {result!r}, expected "
+        "'operator_authorized' — the resolved script is a real secondary "
+        "identity, even though the bare interpreter alone would not be."
+    )
+
+
+def test_own_uid_listener_loopback_stays_operator_authorized(tmp_path, monkeypatch):
+    """Carve-out (Spec #311): an own-UID interpreter listener bound to
+    LOOPBACK (127.0.0.1) is NOT off-host-reachable, so it keeps the
+    unnarrowed Phase 2 (Spec #305) behavior — the bare interpreter's own
+    dpkg ownership is still sufficient, even though the SAME exe/script
+    combination on a non-loopback bind would resolve 'none' (DOD-12). Reuses
+    collector._classify_scope's EXISTING loopback/link-local/wildcard
+    classifier for the carve-out, not a second, independently-maintained
+    loopback check.
+
+    DoD trace: DOD-14 (loopback carve-out).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+    import db as _db
+    _db.init_bastion_db(tmp_path / "bastion.db")  # isolated, empty trust_events/repo_roots
+
+    interpreter_exe = "/usr/bin/python3"
+    script_path = "/opt/mystery/unpackaged_script.py"  # NOT dpkg-owned, NOT in any repo root
+    fake_run = _make_own_uid_subprocess_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1,
+        dpkg_owned_paths=frozenset({interpreter_exe}),
+    )
+    fake_readlink = _make_readlink_mock({"/proc/4242/exe": interpreter_exe})
+    fake_cmdline = _make_cmdline_read_bytes_mock({
+        "/proc/4242/cmdline": ("python3\x00" + script_path + "\x00").encode("utf-8"),
+    })
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink), \
+         mock.patch.object(Path, "read_bytes", new=fake_cmdline):
+        result = provenance.resolve_provenance(
+            port=8642, proto="tcp", bind_ip="127.0.0.1",
+        )
+    assert result == "operator_authorized", (
+        f"own-UID listener on LOOPBACK (127.0.0.1), PID 4242, exe="
+        f"{interpreter_exe!r} (an interpreter, dpkg-owned) resolved "
+        f"{result!r}, expected 'operator_authorized' — a loopback-bound "
+        "own-UID listener is not off-host-reachable and keeps the "
+        "unnarrowed Phase 2 (Spec #305) behavior; the interpreter-script "
+        "narrowing applies ONLY to non-loopback binds."
+    )
+
+
+def test_own_uid_listener_nonloopback_relative_script_anchors_to_listener_cwd_is_none(tmp_path, monkeypatch):
+    """Spec #311 post-audit: a RELATIVE cmdline script token must be anchored to
+    the LISTENER's own cwd (/proc/<pid>/cwd), never resolved against the analyzer
+    process's cwd. A python3 backdoor bound non-loopback, invoked as
+    `cd /tmp/staging && python3 backdoor.py` (relative token, listener cwd
+    OUTSIDE any operator_repo_root), must resolve `none` — the analyzer's own
+    cwd being inside a repo root must NOT launder it to operator_authorized.
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    repo_root = tmp_path / "example-repo"
+    repo_root.mkdir()
+    _seed_operator_repo_roots(tmp_path, [repo_root])
+
+    interpreter_exe = "/usr/bin/python3"
+    fake_run = _make_own_uid_subprocess_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1,
+        dpkg_owned_paths=frozenset({interpreter_exe}),
+    )
+    staging = tmp_path / "staging-not-a-repo"
+    staging.mkdir()
+    (staging / "backdoor.py").write_text("# backdoor\n")  # a REAL file, OUTSIDE any repo root
+    fake_readlink = _make_readlink_mock({
+        "/proc/4242/exe": interpreter_exe,
+        "/proc/4242/cwd": str(staging),
+    })
+    fake_cmdline = _make_cmdline_read_bytes_mock({
+        "/proc/4242/cmdline": b"python3\x00backdoor.py\x00",  # RELATIVE token
+    })
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink), \
+         mock.patch.object(Path, "read_bytes", new=fake_cmdline):
+        result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="100.64.0.10")
+    assert result == "none", (
+        f"a relative cmdline script token whose listener cwd is outside every "
+        f"operator_repo_root must resolve none, got {result!r}"
+    )
+
+
+def test_own_uid_listener_nonloopback_relative_script_in_repo_cwd_is_authorized(tmp_path, monkeypatch):
+    """Differential counterweight to the test above: the SAME relative-token
+    listener, but its cwd (/proc/<pid>/cwd) IS an operator_repo_root, so the
+    anchored script IS inside the repo -> operator_authorized. Proves the
+    post-audit fix anchors correctly (not an always-none over-correction).
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    repo_root = tmp_path / "example-repo"
+    repo_root.mkdir()
+    _seed_operator_repo_roots(tmp_path, [repo_root])
+
+    interpreter_exe = "/usr/bin/python3"
+    fake_run = _make_own_uid_subprocess_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1,
+        dpkg_owned_paths=frozenset({interpreter_exe}),
+    )
+    fake_readlink = _make_readlink_mock({
+        "/proc/4242/exe": interpreter_exe,
+        "/proc/4242/cwd": str(repo_root),
+    })
+    (repo_root / "myscript.py").write_text("# script\n")  # a REAL file inside the repo root
+    fake_cmdline = _make_cmdline_read_bytes_mock({
+        "/proc/4242/cmdline": b"python3\x00myscript.py\x00",  # RELATIVE token, in-repo cwd
+    })
+    with mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("os.readlink", side_effect=fake_readlink), \
+         mock.patch.object(Path, "read_bytes", new=fake_cmdline):
+        result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="100.64.0.10")
+    assert result == "operator_authorized", (
+        f"a relative script token whose listener cwd IS a repo root must resolve "
+        f"operator_authorized, got {result!r}"
+    )
+
+
+def test_own_uid_listener_nonloopback_interpreter_dash_c_or_m_is_none(tmp_path, monkeypatch):
+    """Spec #311 post-audit: an interpreter invoked with -c (inline code) or -m
+    (module) has NO script file — the code string / module name must never be
+    treated as a 'script' that lexically lands in a repo cwd. A
+    `python3 -c "<backdoor>"` or `python3 -m http.server` own-UID listener bound
+    non-loopback, EVEN with its cwd inside a repo root, must resolve `none`.
+    """
+    monkeypatch.setenv("BASTION_BASE_DIR", str(tmp_path))
+    provenance = _import_provenance()
+
+    repo_root = tmp_path / "example-repo"
+    repo_root.mkdir()
+    _seed_operator_repo_roots(tmp_path, [repo_root])
+
+    interpreter_exe = "/usr/bin/python3"
+    fake_run = _make_own_uid_subprocess_mock(
+        ss_stdout=_SS_MIXED_OUTPUT, ss_rc=0, docker_rc=1,
+        dpkg_owned_paths=frozenset({interpreter_exe}),
+    )
+    fake_readlink = _make_readlink_mock({
+        "/proc/4242/exe": interpreter_exe,
+        "/proc/4242/cwd": str(repo_root),  # cwd IS a repo root — must still be none
+    })
+    for cmdline in (
+        b"python3\x00-c\x00print('inline placeholder')\x00",
+        b"python3\x00-m\x00http.server\x00",
+    ):
+        fake_cmdline = _make_cmdline_read_bytes_mock({"/proc/4242/cmdline": cmdline})
+        with mock.patch("subprocess.run", side_effect=fake_run), \
+             mock.patch("os.readlink", side_effect=fake_readlink), \
+             mock.patch.object(Path, "read_bytes", new=fake_cmdline):
+            result = provenance.resolve_provenance(port=8642, proto="tcp", bind_ip="100.64.0.10")
+        assert result == "none", (
+            f"a -c/-m interpreter invocation (no script file) must resolve none, "
+            f"got {result!r} for cmdline {cmdline!r}"
+        )
 
 
 # ---------------------------------------------------------------------------

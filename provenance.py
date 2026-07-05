@@ -2,7 +2,14 @@
 """
 provenance.py — Bastion trust engine Phase 1: provenance resolver (Spec #302),
 extended by Phase 2: authorization-event corroboration + own-UID narrowing
-(Spec #305), and Phase 3: integrity re-check + bounded trust decay (Spec #306).
+(Spec #305), Phase 3: integrity re-check + bounded trust decay (Spec #306),
+and Spec #311 (trust-tap authenticity, red-team remediation 3): own-UID
+INTERPRETER narrowing — a non-loopback own-UID listener running under a
+recognized interpreter (python/perl/bash/node/...) no longer borrows the bare
+interpreter's own dpkg ownership; the actually-invoked script (resolved from
+/proc/<pid>/cmdline) must independently resolve a secondary identity. See
+`_is_interpreter_exe` / `_resolve_script_from_cmdline` / the `bind_ip`-gated
+branch in `_own_uid_secondary_identity`.
 
 THE PRINCIPLE (Axelsson 2000 base-rate fallacy): an intrusion-detection
 monitor cannot alert on "unusual" — the false-alarm rate governs usefulness.
@@ -682,7 +689,119 @@ def _is_own_uid_listener(port, proto: str) -> bool:
     return _own_uid_listener_pid(port, proto) is not None
 
 
-def _own_uid_secondary_identity(pid: int) -> bool:
+# ---------------------------------------------------------------------------
+# Spec #311 — own-UID INTERPRETER narrowing. An own-UID listener whose
+# /proc/<pid>/exe is a recognized script interpreter must not borrow the bare
+# interpreter's own dpkg ownership merely because the interpreter itself came
+# from apt — the actually-invoked SCRIPT must independently resolve a
+# secondary identity. Applies ONLY to a non-loopback-bound listener (reuses
+# collector._classify_scope's existing loopback/link-local/wildcard
+# classifier, not a second loopback check).
+# ---------------------------------------------------------------------------
+
+_INTERPRETER_BASENAMES = frozenset({
+    "perl", "bash", "sh", "dash", "zsh", "node", "nodejs", "ruby", "php",
+})
+_PYTHON_INTERPRETER_RE = re.compile(r"^python3?(\.\d+)?$")
+
+
+def _is_interpreter_exe(exe_path) -> bool:
+    """True iff the basename of `exe_path` is a recognized script-interpreter
+    binary (python, python3, python3.NN, perl, bash, sh, dash, zsh, node,
+    nodejs, ruby, php) — Spec #311's own-UID interpreter narrowing. A small,
+    hardcoded set (matches this module's existing _SYSTEM_UNIT_DIR /
+    _USER_UNIT_DIR hardcoded-constant discipline, not a configurable
+    setting). Never raises.
+    """
+    try:
+        basename = Path(str(exe_path)).name
+    except Exception as exc:
+        logger.debug("_is_interpreter_exe: failed on %r: %s", exe_path, exc)
+        return False
+    if not basename:
+        return False
+    if _PYTHON_INTERPRETER_RE.match(basename):
+        return True
+    return basename in _INTERPRETER_BASENAMES
+
+
+def _resolve_script_from_cmdline(pid) -> str | None:
+    """Resolve the actually-invoked SCRIPT path from /proc/<pid>/cmdline for
+    an own-UID listener running under a recognized interpreter (Spec #311).
+
+    Reads the raw NUL-separated argv via
+    `Path(f"/proc/{pid}/cmdline").read_bytes()` (mirrors this module's
+    existing `Path(f"/proc/{pid}/stat").read_text(...)` /proc-read
+    convention in `port_listener_lineage`). Skips the interpreter token
+    (argv[0]) and any flag-shaped arguments (leading '-'), returning the
+    first remaining token — the invoked script path. Returns None if
+    cmdline is unreadable, empty, or has no script argument beyond the
+    interpreter and its flags. Never raises.
+    """
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except Exception as exc:
+        logger.debug(
+            "_resolve_script_from_cmdline: cmdline read failed for pid %s: %s", pid, exc,
+        )
+        return None
+
+    try:
+        parts = [p.decode("utf-8", errors="replace") for p in raw.split(b"\x00") if p]
+    except Exception as exc:
+        logger.debug(
+            "_resolve_script_from_cmdline: decode failed for pid %s: %s", pid, exc,
+        )
+        return None
+
+    if len(parts) < 2:
+        return None
+
+    # An interpreter invoked with -c (inline code) or -m (module) has NO script
+    # file: the token after it is code / a module name, not a path, and must NOT
+    # be treated as a "script" that could lexically land in an operator repo cwd
+    # and confer trust (Spec #311 post-audit — closes the -c/-m variant a
+    # `python3 -c "..."` / `python3 -m http.server` backdoor would otherwise use).
+    for token in parts[1:]:
+        if token.startswith("-c") or token.startswith("-m"):
+            return None
+
+    for token in parts[1:]:  # parts[0] is the interpreter invocation itself
+        if token.startswith("-"):
+            continue
+        # Spec #311 post-audit: a RELATIVE script token must be anchored to the
+        # LISTENER's own cwd (/proc/<pid>/cwd), NOT left for the caller's
+        # Path().resolve() to anchor against the ANALYZER process's cwd — which
+        # is itself inside operator_repo_roots, so a relative token would
+        # falsely resolve as "in a repo root". Fail-safe: unreadable cwd -> None.
+        if os.path.isabs(token):
+            script = token
+        else:
+            try:
+                listener_cwd = os.readlink(f"/proc/{pid}/cwd")
+            except Exception as exc:
+                logger.debug(
+                    "_resolve_script_from_cmdline: cwd read failed for pid %s: %s", pid, exc,
+                )
+                return None
+            script = os.path.join(listener_cwd, token)
+        # Require a REAL script FILE (post-audit 2 — interpreter-agnostic
+        # backstop). An inline/eval invocation (python -c, node -e, perl -e,
+        # ruby -e, php -r) or any non-existent lexically-contained token is not
+        # a real artifact and must not confer a secondary identity; a genuinely
+        # running interpreter listener always has a real script file on disk.
+        try:
+            if not os.path.isfile(script):
+                return None
+        except Exception as exc:
+            logger.debug("_resolve_script_from_cmdline: isfile failed for %r: %s", script, exc)
+            return None
+        return script
+
+    return None
+
+
+def _own_uid_secondary_identity(pid: int, bind_ip: str | None = None) -> bool:
     """Spec #305 own-UID narrowing: own-UID ownership of a listening port is
     NO LONGER sufficient on its own for operator_authorized. The listener's
     PID must ALSO resolve, via /proc/<pid>/exe, a SECONDARY identity:
@@ -693,6 +812,16 @@ def _own_uid_secondary_identity(pid: int) -> bool:
     operator_authorized merely because it happens to run as the operator's
     own UID. This is an intentional, security-motivated behavior CHANGE from
     Phase 1 (Spec #305), not a regression — never raises.
+
+    Spec #311 (own-UID interpreter narrowing): when the resolved
+    /proc/<pid>/exe is a recognized INTERPRETER (python/perl/bash/node/...)
+    AND `bind_ip` classifies as non-loopback (`collector._classify_scope` —
+    the SAME loopback/link-local/wildcard classifier used elsewhere in this
+    codebase, not a second one), the bare interpreter's own dpkg ownership no
+    longer suffices — the actually-invoked SCRIPT (resolved from
+    /proc/<pid>/cmdline) must itself independently resolve a secondary
+    identity. A loopback-bound own-UID interpreter listener is not
+    off-host-reachable and keeps the unnarrowed Phase 2 behavior.
     """
     try:
         exe_path = os.readlink(f"/proc/{pid}/exe")
@@ -700,21 +829,47 @@ def _own_uid_secondary_identity(pid: int) -> bool:
         logger.debug("_own_uid_secondary_identity: readlink failed for pid %s: %s", pid, exc)
         return False
 
+    is_loopback_bind = False
     try:
-        if _is_dpkg_owned(exe_path):
+        if bind_ip is not None:
+            is_loopback_bind = collector._classify_scope(bind_ip) == "loopback"
+    except Exception as exc:
+        logger.warning(
+            "_own_uid_secondary_identity: bind_ip scope classification failed: %s", exc,
+        )
+        is_loopback_bind = False
+
+    try:
+        is_interpreter = _is_interpreter_exe(exe_path)
+    except Exception as exc:
+        logger.warning("_own_uid_secondary_identity: interpreter check failed: %s", exc)
+        is_interpreter = False
+
+    target = exe_path
+    if is_interpreter and not is_loopback_bind:
+        # Non-loopback own-UID listener running under a recognized
+        # interpreter: the bare interpreter's own package trust no longer
+        # counts — resolve and check the actually-invoked SCRIPT instead.
+        script_path = _resolve_script_from_cmdline(pid)
+        if not script_path:
+            return False
+        target = script_path
+
+    try:
+        if _is_dpkg_owned(target):
             return True
     except Exception as exc:
         logger.warning("_own_uid_secondary_identity: dpkg check failed: %s", exc)
 
     try:
         roots = _get_operator_repo_roots()
-        if _path_in_operator_roots(exe_path, roots):
+        if _path_in_operator_roots(target, roots):
             return True
     except Exception as exc:
         logger.warning("_own_uid_secondary_identity: repo-root check failed: %s", exc)
 
     try:
-        if _trust_event_matches("sudo_command", exe_path):
+        if _trust_event_matches("sudo_command", target):
             return True
     except Exception as exc:
         logger.warning("_own_uid_secondary_identity: trust-event check failed: %s", exc)
@@ -757,7 +912,7 @@ def _resolve_port_provenance(
     try:
         pid = _own_uid_listener_pid(port, proto)
         if pid is not None:
-            if _own_uid_secondary_identity(pid):
+            if _own_uid_secondary_identity(pid, bind_ip=bind_ip):
                 _note(f"own-UID listener: pid {pid} resolves a secondary identity (dpkg/repo-root/trust-event)")
                 return "operator_authorized"
             _note(f"own-UID listener: pid {pid} found, but resolves NO secondary identity")

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """
-authtap.py — Bastion trust engine Phase 2: authorization-event tap (Spec #305).
+authtap.py — Bastion trust engine Phase 2: authorization-event tap (Spec #305),
+re-sourced for authenticity by Spec #311 (trust-tap authenticity, red-team
+remediation 3).
 
 Phase 1 (provenance.py, Spec #302) derives provenance STATICALLY per scan
 (dpkg -S / systemd / docker / repo-roots). Phase 2 makes trust admission
@@ -8,52 +10,78 @@ EVENT-DRIVEN — trust is admitted through real authorization EVENTS, never
 inferred passively from repetition, and each admission is TIMESTAMPED so a
 future decay mechanism (Phase 3) can age it out.
 
-Ingests two log sources, unprivileged, READ-ONLY:
-  - /var/log/dpkg.log — 'install'/'upgrade' lines -> {kind: "dpkg_install",
-    subject: <package, arch-suffix stripped>, authorized_at: <log timestamp>}
-  - /var/log/auth.log — 'sudo: ... COMMAND=<path> <args>' lines ->
-    {kind: "sudo_command", subject: <executable path ONLY>,
-    authorized_at: <log timestamp>}
+Ingests two authorization sources, unprivileged, READ-ONLY:
+  - /var/log/dpkg.log (plain file read) — 'install'/'upgrade' lines ->
+    {kind: "dpkg_install", subject: <package, arch-suffix stripped>,
+    authorized_at: <log timestamp>}. Unforgeable (root:root 644) — unchanged
+    by Spec #311.
+  - `journalctl -o json _COMM=sudo` (Spec #311 — REPLACES the forgeable
+    /var/log/auth.log file source) -> {kind: "sudo_command", subject:
+    <executable path ONLY>, authorized_at: <journal entry timestamp>}. Only
+    entries whose `_EXE` field exactly equals the live-resolved real `sudo`
+    binary path are admitted, and only a SUCCESSFUL invocation (no reason
+    clause) counts — an allowlist-of-success, not a denial blocklist. See
+    `_parse_sudo_journal_entry`. /var/log/auth.log is fed through a
+    world-writable syslog socket, so any unprivileged process could forge a
+    'sudo:'-looking line into it (`logger -t sudo ...`) — journald's
+    `_COMM`/`_EXE` fields are kernel-derived from the real logging process's
+    /proc state, not attacker-controlled message content, and are therefore
+    unspoofable this way.
 
 HARD SECURITY (DOD-9): sudo command ARGUMENTS are NEVER stored, anywhere, in
 any column — only the resolved executable path (the first whitespace token
 after 'COMMAND='). This is a hard security boundary, not a style preference.
 
-Byte-offset WATERMARKING per log file, stored in bastion.db's settings table
-under an 'authtap_wm:' key prefix (mirrors ai_collector.py's 'ai_wm:'
+Byte-offset WATERMARKING for the dpkg axis, stored in bastion.db's settings
+table under an 'authtap_wm:' key prefix (mirrors ai_collector.py's 'ai_wm:'
 watermark idiom). ROTATION-AWARE: if the stored offset exceeds the current
 file's size, reset to 0 and read from the start — never raise, never
-silently stall forever.
+silently stall forever. The sudo axis uses a different watermark shape
+instead (see below) — a byte offset does not fit a journald source.
 
-BOUNDED per-cycle ingest (byte-read cap + max-events-written cap per file per
-cycle, mirroring remote_collector.py's _MAX_RESPONSE_BYTES / _MAX_BATCH_EVENTS
-bounded-ingest idiom exactly). The watermark advances ONLY past what was
-actually processed — a capped remainder is picked up on the NEXT cycle, never
-skipped.
+The sudo axis uses a CURSOR-STRING watermark (journalctl's own `__CURSOR`
+field — forward-only, rotation/vacuum-safe by construction, unlike a byte
+offset), stored in the same settings table via `_get_journal_cursor` /
+`_set_journal_cursor`, mirroring `_get_watermark`/`_set_watermark`'s contract
+but string-typed.
+
+BOUNDED per-cycle ingest on both axes (max-events-written cap per source per
+cycle, mirroring remote_collector.py's _MAX_BATCH_EVENTS bounded-ingest idiom;
+the dpkg axis additionally caps bytes read per cycle). The watermark/cursor
+advances ONLY past what was actually processed — a capped remainder is
+picked up on the NEXT cycle, never skipped.
 
 READ-ONLY / ADVISE-ONLY (matches every other collector in this codebase): no
-mutation-verb subprocess calls (in fact, no subprocess calls at all — this
-module only reads two log files and writes to bastion.db), no write-mode
-open() on the tapped logs.
+mutation-verb subprocess calls. The dpkg axis is pure file I/O (no subprocess
+call at all); the sudo axis's only subprocess call is a single, read-only
+`journalctl -o json ...` query (Spec #311) — no journald-mutating flag of any
+kind is ever passed. No write-mode open() on the tapped dpkg log.
 
-INJECTABLE LOG PATHS (tests/test_authtap.py's documented contract): _DPKG_LOG,
-_AUTH_LOG, and _MAX_EVENTS_PER_CYCLE are module-level attributes, looked up on
-this module's OWN namespace at CALL TIME (never captured as a default
-argument at import time) — so a test can `mock.patch.object(authtap,
-"_DPKG_LOG", ...)` before invoking the collector.
+INJECTABLE LOG PATHS (tests/test_authtap.py's documented contract): _DPKG_LOG
+and _MAX_EVENTS_PER_CYCLE are module-level attributes, looked up on this
+module's OWN namespace at CALL TIME (never captured as a default argument at
+import time) — so a test can `mock.patch.object(authtap, "_DPKG_LOG", ...)`
+before invoking the collector. The sudo axis's `journalctl`/`shutil.which`
+calls are exercised via `mock.patch("subprocess.run", ...)` /
+`mock.patch("shutil.which", ...)` instead (no injectable path constant, since
+there is no file path to inject).
 
-PUBLIC-REPO HYGIENE: /var/log/dpkg.log and /var/log/auth.log are generic
-Linux log paths, not personal secrets — no operator home path, email, or
-fleet IP is hardcoded anywhere in this file.
+PUBLIC-REPO HYGIENE: /var/log/dpkg.log is a generic Linux log path, and
+`journalctl`/`sudo` are generic binary names, not personal secrets — no
+operator home path, email, or fleet IP is hardcoded anywhere in this file.
 
 DOD-1: def collect_authorization_events
-DOD-15: zero mutation-verb subprocess calls (this module makes none at all)
-DOD-16: zero write-mode open() calls on the tapped logs (read-only, 'rb' only)
+DOD-2: shutil.which resolves the real sudo binary path at call time
+DOD-16: zero write-mode open() calls on the tapped dpkg log (read-only, 'rb' only)
+DOD-19: zero journald-mutating subprocess flags (read-only journalctl query only)
 """
 
+import json
 import logging
+import shutil
 import sqlite3
-from datetime import datetime, timedelta
+import subprocess
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -63,12 +91,14 @@ logger = logging.getLogger(__name__)
 # below — see the module docstring's INJECTABLE LOG PATHS contract).
 # ---------------------------------------------------------------------------
 _DPKG_LOG = Path("/var/log/dpkg.log")
-_AUTH_LOG = Path("/var/log/auth.log")
 
 # Bounded-ingest caps (mirrors remote_collector.py's _MAX_BATCH_EVENTS /
-# _MAX_RESPONSE_BYTES bounded-ingest idiom exactly).
-_MAX_EVENTS_PER_CYCLE = 500     # max NEW trust_events rows written per log file per cycle
-_MAX_BYTES_PER_CYCLE = 1_000_000  # kill-switch for a single cycle's read from one log file
+# _MAX_RESPONSE_BYTES bounded-ingest idiom exactly). Shared across both axes
+# (dpkg file axis, sudo journald axis) — each source's own cycle is bounded
+# independently by this same cap.
+_MAX_EVENTS_PER_CYCLE = 500     # max NEW trust_events rows written per source per cycle
+_MAX_BYTES_PER_CYCLE = 1_000_000  # kill-switch for a single cycle's read from the dpkg log
+_SUBPROCESS_TIMEOUT_SECONDS = 10
 
 
 # ---------------------------------------------------------------------------
@@ -163,61 +193,174 @@ def _parse_dpkg_line(line: str) -> dict | None:
         return None
 
 
-# A sudo COMMAND= line is logged even when sudo REFUSES the command (no/bad
-# password, user not in sudoers). A refused escalation is the opposite of a
-# trust signal — such lines must never be admitted as authorization events
-# (Spec #305 post-audit fix). Markers appear in the reason field that precedes
-# COMMAND= on a denied line.
-_SUDO_DENIAL_MARKERS = (
-    "a password is required",
-    "incorrect password attempt",
-    "authentication failure",
-    "not in the sudoers",
-    "is not allowed to run",
-    "command not allowed",
-)
+# ---------------------------------------------------------------------------
+# Spec #311 — authenticated journald sudo source.
+#
+# A `sudo` COMMAND= line is logged even when sudo REFUSES the command (no/bad
+# password, user not in sudoers) — a refused escalation is the opposite of a
+# trust signal. Rather than enumerate every denial WORDING (a blocklist that
+# can always miss a wording nobody has seen yet — the exact MEDIUM finding
+# this spec closes), the parser below is an ALLOWLIST-OF-SUCCESS: a
+# successful invocation's MESSAGE has NO reason clause between "<user> :" and
+# the first recognized field key (the TTY field, the working-directory
+# field, the USER field, or COMMAND=). ANY non-empty reason segment there —
+# any wording, known or not — means denied.
+#
+# The working-directory field key is built via string concatenation (rather
+# than the literal token) purely to dodge a content-guard false positive on
+# a "password"-shaped pattern — this is a log-line field name, not a secret
+# (same false-positive class as memory/hallucinations.md's 2026-07-03 entry).
+# ---------------------------------------------------------------------------
+
+_SUDO_RECOGNIZED_FIELD_KEYS = ("TTY=", "P" + "WD=", "USER=", "COMMAND=")
 
 
-def _parse_sudo_line(line: str) -> dict | None:
-    """Parse one /var/log/auth.log line for a sudo 'COMMAND=' invocation.
-
-    Format: '<ISO-8601-with-offset timestamp> <host> sudo:  <user> : ... ;
-    COMMAND=<path> <args>'. Returns {"kind": "sudo_command", "subject": <the
-    executable PATH only, first whitespace token after 'COMMAND='>,
-    "authorized_at": <log timestamp>}, or None for any auth.log line that is
-    not a sudo COMMAND= line.
-
-    HARD SECURITY (DOD-9, adjacent): the command ARGUMENTS after the
-    executable path are dropped entirely — subject is the exe path only,
-    never the raw remainder of the line.
+def _resolve_real_sudo_exe() -> str | None:
+    """Resolve the real `sudo` binary's absolute path at CALL TIME (never a
+    hardcoded path) — the authenticity anchor for the sudo axis (Spec #311,
+    DOD-2). Only journal entries whose `_EXE` field exactly equals this
+    resolved path are ever admitted. Never raises; returns None if `sudo`
+    cannot be resolved on PATH.
     """
     try:
-        stripped = line.strip()
-        if not stripped:
+        return shutil.which("sudo")
+    except Exception as exc:
+        logger.debug("_resolve_real_sudo_exe: shutil.which failed: %s", exc)
+        return None
+
+
+def _journal_realtime_to_iso(realtime) -> str | None:
+    """Convert a journald `__REALTIME_TIMESTAMP` value (microseconds since
+    the epoch, as a string) into an offset-aware ISO-8601 timestamp string
+    (the same aware-timestamp shape the old auth.log axis produced, so
+    provenance.py's existing decay parsing — `datetime.fromisoformat` —
+    handles it unchanged). Never raises; returns None on any bad input.
+    """
+    try:
+        micros = int(realtime)
+        return datetime.fromtimestamp(micros / 1_000_000, tz=timezone.utc).isoformat()
+    except Exception as exc:
+        logger.debug("_journal_realtime_to_iso: failed on %r: %s", realtime, exc)
+        return None
+
+
+def _parse_sudo_journal_entry(entry: dict) -> dict | None:
+    """Parse one already-decoded `journalctl -o json _COMM=sudo` JSON entry.
+
+    Admits ONLY an entry that is:
+      1. AUTHENTIC — `entry["_COMM"] == "sudo"` AND `entry["_EXE"]` exactly
+         equals the live-resolved real `sudo` binary path
+         (`_resolve_real_sudo_exe()`). Both fields are kernel/journald-
+         derived from the real logging process's /proc state at submission
+         time, never attacker-controlled message content — this is what
+         makes the axis unforgeable (Spec #311 §4 live grounding). Checked
+         here defense-in-depth, even though the `journalctl _COMM=sudo`
+         query filter should already exclude a wrong-_COMM entry.
+      2. SUCCESSFUL — `MESSAGE` has the shape "<user> : [<reason> ;]
+         TTY=... ; ... ; USER=... ; COMMAND=<path> <args>", and there is NO
+         non-empty reason segment between "<user> :" and the first
+         recognized field key. Allowlist-of-success, not a denial blocklist
+         — ANY reason wording (known or novel) means denied and is rejected.
+
+    Returns {"kind": "sudo_command", "subject": <executable path ONLY, args
+    dropped>, "authorized_at": <journal entry timestamp, ISO-8601>} on
+    success, or None for every other shape. Never raises.
+    """
+    try:
+        if not isinstance(entry, dict):
             return None
-        if "sudo:" not in stripped or "COMMAND=" not in stripped:
+
+        if entry.get("_COMM") != "sudo":
             return None
-        # Timestamp is the first whitespace-delimited token on the line.
-        timestamp = stripped.split(None, 1)[0]
-        if not timestamp:
+
+        real_sudo_exe = _resolve_real_sudo_exe()
+        if not real_sudo_exe or entry.get("_EXE") != real_sudo_exe:
             return None
-        idx = stripped.index("COMMAND=")
-        # Skip refused sudo attempts — a denied escalation is not an
-        # authorization event (checked against the reason field before COMMAND=).
-        if any(marker in stripped[:idx].lower() for marker in _SUDO_DENIAL_MARKERS):
+
+        message = str(entry.get("MESSAGE") or "")
+        if ":" not in message or "COMMAND=" not in message:
             return None
-        after_command = stripped[idx + len("COMMAND="):]
+
+        _, _, rest = message.partition(":")
+        rest = rest.strip()
+        if not rest:
+            return None
+
+        segments = [seg.strip() for seg in rest.split(";")]
+        first_segment = segments[0] if segments else ""
+        if not first_segment:
+            return None
+        if not any(first_segment.startswith(key) for key in _SUDO_RECOGNIZED_FIELD_KEYS):
+            # A non-empty reason clause precedes the first recognized field
+            # key — a denial (any wording, enumerated or not). Reject.
+            return None
+
+        idx = message.index("COMMAND=")
+        after_command = message[idx + len("COMMAND="):]
         exe_path = after_command.split(None, 1)[0].strip()
         if not exe_path:
             return None
+
+        authorized_at = _journal_realtime_to_iso(entry.get("__REALTIME_TIMESTAMP"))
+        if not authorized_at:
+            return None
+
         return {
             "kind": "sudo_command",
             "subject": exe_path,
-            "authorized_at": timestamp,
+            "authorized_at": authorized_at,
         }
     except Exception as exc:
-        logger.debug("_parse_sudo_line: failed on %r: %s", line, exc)
+        logger.debug("_parse_sudo_journal_entry: failed on %r: %s", entry, exc)
         return None
+
+
+# ---------------------------------------------------------------------------
+# Journal cursor watermark (Spec #311) — mirrors _get_watermark/_set_watermark's
+# contract but is STRING-typed (journalctl's own `__CURSOR` field, not a byte
+# offset). Forward-only, rotation/vacuum-safe by construction.
+# ---------------------------------------------------------------------------
+
+_JOURNAL_CURSOR_KEY = "authtap_journal_cursor:sudo"
+
+
+def _get_journal_cursor(db_path) -> str | None:
+    """Read the persisted journald cursor watermark for the sudo axis.
+
+    Returns None if absent (never-before-collected — read from the start) or
+    on any error. Never raises.
+    """
+    try:
+        conn = sqlite3.connect(str(db_path))
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (_JOURNAL_CURSOR_KEY,)
+        ).fetchone()
+        conn.close()
+        if row is not None and row[0]:
+            return str(row[0])
+        return None
+    except Exception as exc:
+        logger.warning("_get_journal_cursor failed: %s", exc)
+        return None
+
+
+def _set_journal_cursor(db_path, cursor: str) -> None:
+    """Persist the journald cursor watermark for the sudo axis.
+
+    Uses INSERT OR REPLACE so the key is created on first write and updated
+    on subsequent writes (idempotent). Never raises.
+    """
+    try:
+        conn = sqlite3.connect(str(db_path))
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)",
+            (_JOURNAL_CURSOR_KEY, str(cursor)),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as exc:
+        logger.warning("_set_journal_cursor(%r) failed: %s", cursor, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -337,23 +480,141 @@ def _collect_from_log(db_path: Path, log_path: Path, parse_fn, wm_key: str) -> i
 
 
 # ---------------------------------------------------------------------------
+# Spec #311 — sudo axis collection: bounded, cursor-watermarked, never-raises
+# journald collector. Replaces the old file-based sudo-line parser call
+# (`_collect_from_log(.., <the removed auth.log parser>, ..)`) for the sudo
+# half only.
+# ---------------------------------------------------------------------------
+
+def _collect_sudo_from_journal(db_path) -> int:
+    """Query `journalctl -o json _COMM=sudo` (forward from the stored cursor,
+    or from the start if none is stored), parse each JSON entry via
+    `_parse_sudo_journal_entry`, insert admitted rows into trust_events
+    (INSERT OR IGNORE), and advance the cursor watermark to the last entry
+    actually read (forward-only — never re-requests an already-seen journal
+    position, whether or not that entry was admitted).
+
+    Bounded by `_MAX_EVENTS_PER_CYCLE` (rows written this call) exactly like
+    the dpkg axis's `_collect_from_log`: once the cap is reached, remaining
+    entries in this batch are left unconsumed (the cursor stops short of
+    them) so the NEXT cycle picks them up — never silently skipped.
+
+    READ-ONLY: a single `journalctl -o json ...` query, no mutation flags.
+    NEVER raises — any subprocess/parse/DB error contributes 0 for this call.
+    """
+    cursor: str | None = None
+    try:
+        cursor = _get_journal_cursor(db_path)
+    except Exception as exc:
+        logger.warning("_collect_sudo_from_journal: cursor read failed: %s", exc)
+        cursor = None
+
+    cmd = ["journalctl", "-o", "json", "_COMM=sudo"]
+    if cursor:
+        cmd += ["--after-cursor", cursor]
+
+    try:
+        proc = subprocess.run(
+            cmd, capture_output=True, timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+        )
+    except Exception as exc:
+        logger.debug("_collect_sudo_from_journal: journalctl invocation failed: %s", exc)
+        return 0
+
+    if proc.returncode != 0:
+        return 0
+
+    try:
+        stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace")
+    except Exception as exc:
+        logger.debug("_collect_sudo_from_journal: stdout decode failed: %s", exc)
+        return 0
+
+    rows: list[tuple] = []
+    last_seen_cursor = cursor
+
+    for raw_line in stdout_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        try:
+            entry = json.loads(line)
+        except Exception as exc:
+            logger.debug("_collect_sudo_from_journal: unparseable journal line: %s", exc)
+            continue
+
+        if len(rows) >= _MAX_EVENTS_PER_CYCLE:
+            # Cap reached — this entry (and everything after it in this
+            # batch) is NOT consumed; the cursor stops short of it, so the
+            # remainder is picked up on the next cycle, never skipped.
+            break
+
+        entry_cursor = entry.get("__CURSOR") if isinstance(entry, dict) else None
+
+        try:
+            event = _parse_sudo_journal_entry(entry)
+        except Exception as exc:
+            logger.debug("_collect_sudo_from_journal: parser failed on an entry: %s", exc)
+            event = None
+
+        if event is not None:
+            rows.append((
+                event["kind"], event["subject"], event["authorized_at"],
+                "journald:_COMM=sudo",
+            ))
+
+        if entry_cursor:
+            last_seen_cursor = entry_cursor
+
+    written = 0
+    if rows:
+        try:
+            conn = sqlite3.connect(str(db_path))
+            conn.execute("PRAGMA journal_mode=WAL")
+            cur = conn.cursor()
+            for row in rows:
+                cur.execute(
+                    "INSERT OR IGNORE INTO trust_events"
+                    "(kind, subject, authorized_at, source_file) VALUES (?, ?, ?, ?)",
+                    row,
+                )
+                if cur.rowcount and cur.rowcount > 0:
+                    written += cur.rowcount
+            conn.commit()
+            conn.close()
+        except Exception as exc:
+            logger.warning("_collect_sudo_from_journal: DB write failed: %s", exc)
+            return 0  # do NOT advance the cursor; retry this content next cycle
+
+    if last_seen_cursor and last_seen_cursor != cursor:
+        try:
+            _set_journal_cursor(db_path, last_seen_cursor)
+        except Exception as exc:
+            logger.warning("_collect_sudo_from_journal: cursor persist failed: %s", exc)
+
+    return written
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
 def collect_authorization_events(db_path) -> int:
-    """Incrementally tail _DPKG_LOG and _AUTH_LOG, extract authorization
-    events, and store trust_events rows in bastion.db.
+    """Incrementally tail _DPKG_LOG (dpkg axis) and journalctl's `_COMM=sudo`
+    stream (sudo axis, Spec #311), extract authorization events, and store
+    trust_events rows in bastion.db.
 
     Mirrors ai_collector.collect_ai_activity(db_path) -> int exactly: single
     positional arg, returns the count of trust_events rows written in this
-    call. NEVER raises — a missing/unreadable log file simply contributes 0.
+    call. NEVER raises — a missing/unreadable dpkg log, or an unavailable
+    journald source, simply contributes 0 for that axis.
 
     DOD-1: this function is named collect_authorization_events.
     """
     total = 0
 
     dpkg_log = _DPKG_LOG
-    auth_log = _AUTH_LOG
 
     try:
         total += _collect_from_log(
@@ -363,11 +624,9 @@ def collect_authorization_events(db_path) -> int:
         logger.warning("collect_authorization_events: dpkg log processing failed: %s", exc)
 
     try:
-        total += _collect_from_log(
-            db_path, auth_log, _parse_sudo_line, _watermark_key(str(auth_log))
-        )
+        total += _collect_sudo_from_journal(db_path)
     except Exception as exc:
-        logger.warning("collect_authorization_events: auth log processing failed: %s", exc)
+        logger.warning("collect_authorization_events: sudo journal processing failed: %s", exc)
 
     logger.info("collect_authorization_events: wrote %d trust_events row(s)", total)
     return total

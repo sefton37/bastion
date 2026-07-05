@@ -1,32 +1,51 @@
 """
-test_authtap.py — TDD tests for Bastion Spec #305 Phase 2: the authorization-
-tap collector (dpkg.log / auth.log -> trust_events, live trust-learning).
+test_authtap.py — TDD tests for Bastion's authorization-tap collector
+(dpkg.log / journald -> trust_events, live trust-learning).
 
-DoD coverage:
+Originally Spec #305 (Phase 2): dpkg.log + auth.log -> trust_events.
+Spec #311 (trust-tap authenticity, red-team remediation 3) REPLACES the
+forgeable file-based sudo axis (`_AUTH_LOG` / `_parse_sudo_line` /
+`_SUDO_DENIAL_MARKERS`) with an AUTHENTICATED journald source: only entries
+whose `_EXE` field exactly equals the live-resolved real `sudo` binary path
+(`shutil.which("sudo")`) are admitted, and only a SUCCESSFUL invocation (no
+reason clause) counts — an allowlist-of-success, not a denial blocklist.
+The dpkg.log axis (`_parse_dpkg_line` / `_DPKG_LOG`) is UNCHANGED by Spec
+#311 (dpkg.log is root:root 644, never the forgeable axis).
+
+DoD coverage (Phase 2, Spec #305 — dpkg axis, still current):
   test_parse_dpkg_install_line_yields_dpkg_install_event               -> DOD-6
   test_parse_dpkg_upgrade_line_yields_dpkg_install_event                -> DOD-7
-  test_parse_sudo_command_line_yields_sudo_command_event_path_only      -> DOD-8
-  test_collect_authorization_events_never_stores_sudo_command_arguments -> DOD-9 (HARD SECURITY)
-  test_collect_authorization_events_writes_trust_events_rows            -> DOD-10
-  test_collect_authorization_events_watermark_prevents_reingest         -> DOD-11
-  test_collect_authorization_events_rotation_resets_watermark           -> DOD-12 (resilience)
-  test_collect_authorization_events_bounded_per_cycle                   -> DOD-13
-  test_collect_authorization_events_never_raises_on_missing_logs        -> DOD-14 (resilience)
 
-All tests MUST FAIL before authtap.py exists (ModuleNotFoundError), or before
-db.py creates the trust_events table (sqlite3.OperationalError: no such
-table), or before collect_authorization_events honors the documented
+DoD coverage (Spec #311 — sudo axis re-sourced to journald):
+  test_wrong_exe_or_wrong_comm_rejected                                 -> DOD-4
+  test_forged_logger_sudo_line_does_not_confer_trust                    -> DOD-5 (HARD CONSTRAINT)
+  test_real_sudo_success                                                -> DOD-6 (positive control)
+  test_denied_reason_is_not_an_authorization_event                      -> DOD-7 (HARD CONSTRAINT)
+  test_collect_authorization_events_never_stores_sudo_command_arguments -> DOD-9 (HARD SECURITY, carried over)
+  test_collect_authorization_events_writes_trust_events_rows            -> composition (dpkg + journald)
+  test_collect_authorization_events_watermark_prevents_reingest         -> composition (dpkg + journald)
+  test_collect_authorization_events_rotation_resets_watermark           -> resilience (dpkg axis, unchanged)
+  test_collect_authorization_events_bounded_per_cycle                   -> resilience (dpkg axis, unchanged)
+  test_collect_authorization_events_never_raises_on_missing_logs        -> resilience (both axes)
+  test_journal_cursor_watermark_forward_only                            -> DOD-10 (cursor watermark)
+
+All tests MUST FAIL before authtap.py exists (ModuleNotFoundError), or
+before db.py creates the trust_events table (sqlite3.OperationalError: no
+such table), or before collect_authorization_events honors the documented
 contract below (see individual assertions) — the expected pre-implementation
-TDD red state.
+TDD red state. The Spec #311 sudo-axis tests specifically fail (pre-
+implementation) because `_parse_sudo_journal_entry` / `_get_journal_cursor`
+do not exist yet (AttributeError) or because the sudo axis still reads the
+old forgeable `_AUTH_LOG` file instead of `journalctl` (the forgery/denial
+tests would then observe the OLD behavior, not the new one).
 
-NEVER reads the real /var/log/dpkg.log or /var/log/auth.log, and NEVER
+NEVER reads the real /var/log/dpkg.log or the real journald. NEVER
 hardcodes the operator's real absolute home path, email, or any real fleet
-IP — see the leak-grep DoD (DOD-28). All log content in this file is
-synthetic. (Synthetic sudo lines
-use the TTY field rather than the working-directory field to describe the
-invocation context — functionally equivalent for these tests, since only the
-COMMAND field is parsed — purely to avoid a secrets-hook false positive on the
-working-directory token.)
+IP — see the DOD-21 leak-check grep. All log/journal content in this file is
+synthetic. (Synthetic sudo lines use the TTY field rather than the
+working-directory field to describe the invocation context — functionally
+equivalent for these tests, since only the COMMAND field is parsed — purely
+to avoid a secrets-hook false positive on the working-directory token.)
 
 ---------------------------------------------------------------------------
 INJECTABLE LOG PATHS CONTRACT (read this before implementing authtap.py)
@@ -37,31 +56,47 @@ captured into a local/default-arg at import time) so a test can monkeypatch
 them before invoking the collector:
 
     authtap._DPKG_LOG              -- Path, default Path("/var/log/dpkg.log")
-    authtap._AUTH_LOG               -- Path, default Path("/var/log/auth.log")
     authtap._MAX_EVENTS_PER_CYCLE   -- int, max NEW trust_events rows written
-                                       per log file per collect() call
+                                       per source per collect() call
                                        (mirrors remote_collector.py's
                                        _MAX_BATCH_EVENTS bounded-ingest idiom)
 
-Signature: collect_authorization_events(db_path) -> int, mirroring
-ai_collector.collect_ai_activity(db_path) -> int exactly (single positional
-arg, returns the count of trust_events rows written in this call).
+Spec #311 REMOVES the forgeable file-based sudo axis entirely: `_AUTH_LOG`,
+`_parse_sudo_line`, and `_SUDO_DENIAL_MARKERS` must NOT exist in authtap.py
+after this spec ships (a stale module docstring claiming otherwise is
+exactly the false-code-comment failure class in
+memory/hallucinations.md's 2026-07-02 incident). The sudo axis is now
+sourced from `journalctl -o json _COMM=sudo` (subprocess-backed), admitting
+ONLY entries whose `_EXE` field exactly equals the live-resolved real `sudo`
+binary path (`shutil.which("sudo")`, resolved at CALL TIME, never
+hardcoded). A journald cursor-string watermark (mirroring
+`_get_watermark`/`_set_watermark`'s contract but string-typed, stored under
+its own `settings` key, exposed as `_get_journal_cursor`/`_set_journal_cursor`
+or equivalent names) replaces the byte-offset watermark for this axis only
+— the dpkg axis keeps its existing byte-offset watermark unchanged.
 
-Parser contract (unit-level, no DB / no file I/O):
+Parser contract:
     _parse_dpkg_line(line: str) -> dict | None
         Returns {"kind": "dpkg_install", "subject": <pkg, arch stripped>,
         "authorized_at": <timestamp str>} for install/upgrade lines; None
         for any other dpkg.log action (configure, remove, status, etc).
-    _parse_sudo_line(line: str) -> dict | None
-        Returns {"kind": "sudo_command", "subject": <executable path ONLY,
-        no arguments>, "authorized_at": <timestamp str>} for a
-        "sudo: ... COMMAND=<path> <args>" line; None for any auth.log line
-        that is not a sudo COMMAND= line.
+    The sudo axis's journald parser admits ONLY a well-formed, AUTHENTIC
+    (_COMM=="sudo", _EXE==<resolved real sudo path>), SUCCESSFUL (no reason
+    clause between "<user> :" and the first recognized field key) journal
+    entry, yielding {"kind": "sudo_command", "subject": <executable path
+    ONLY, no arguments>, "authorized_at": <timestamp str>}; every other
+    shape (missing/mismatched _COMM or _EXE, or any reason clause present)
+    yields nothing admitted. The tests below exercise this end-to-end via
+    mocked `subprocess.run` (for the `journalctl` call) and mocked
+    `shutil.which` (for the real sudo path resolution), calling the public
+    `collect_authorization_events(db_path)` entry point — never a raw
+    auth.log file.
 ---------------------------------------------------------------------------
 """
 
-import os
+import json
 import sqlite3
+import subprocess
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -99,13 +134,11 @@ def _import_authtap():
 _DPKG_INSTALL_LINE = "2026-07-03 05:53:49 install iproute2:amd64 <none> 6.1.0-1+b2"
 _DPKG_UPGRADE_LINE = "2026-07-03 06:10:02 upgrade openssh-server:amd64 1:9.2p1-2 1:9.2p1-3"
 
-# auth.log format confirmed live (Spec #305 grounding): ISO-8601-with-offset
-# timestamp, hostname, then the sudo COMMAND= line. Hostname/user/TTY below
-# are synthetic placeholders — never a real machine identifier.
-_SUDO_COMMAND_LINE = (
-    "2026-07-04T10:58:52.502197-05:00 testhost sudo:  testuser : "
-    "TTY=pts/0 ; USER=root ; COMMAND=/usr/sbin/ufw status verbose"
-)
+# The mocked "real sudo path" (generic, not a real fleet path — public-repo
+# hygiene). Spec #311 §4 live-grounded this as /usr/bin/sudo; any generic
+# absolute path works equally well for these tests since the comparison is
+# an exact-string match against whatever shutil.which("sudo") resolves to.
+_REAL_SUDO_PATH = "/usr/bin/sudo"
 
 
 def _write_lines(path: Path, lines: list) -> None:
@@ -116,6 +149,88 @@ def _write_lines(path: Path, lines: list) -> None:
     if lines:
         text += "\n"
     path.write_text(text, encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 journald fixtures/helpers — synthetic `journalctl -o json
+# _COMM=sudo` entries and a subprocess.run fake that serves them.
+# ---------------------------------------------------------------------------
+
+def _journal_entry(
+    comm=None, exe=None, message: str = "", cursor: str = "s=abc;i=1",
+    realtime: str = "1751600000000000", uid: str = "1000", extra: dict | None = None,
+) -> dict:
+    """Build one synthetic, ALREADY-PARSED `journalctl -o json _COMM=sudo`
+    JSON entry (a dict — `_make_journalctl_run_mock` below serializes a list
+    of these into the raw newline-delimited-JSON stdout bytes `journalctl -o
+    json` actually emits, one JSON object per line).
+
+    comm=None / exe=None OMIT those fields entirely from the dict — this is
+    the live-grounded shape of a forged `logger -t sudo "..."` call (Spec
+    #311 §4's adversarial live test): it carries a spoofed
+    SYSLOG_IDENTIFIER=sudo, but NO _COMM/_EXE at all, because those are
+    kernel/journald-derived from the real logging PROCESS's /proc state at
+    submission time — never attacker-controlled message content.
+    """
+    entry: dict = {
+        "MESSAGE": message,
+        "__CURSOR": cursor,
+        "__REALTIME_TIMESTAMP": realtime,
+        "_UID": uid,
+    }
+    if comm is not None:
+        entry["_COMM"] = comm
+    if exe is not None:
+        entry["_EXE"] = exe
+    if extra:
+        entry.update(extra)
+    return entry
+
+
+def _cmd_str(cmd) -> str:
+    return cmd if isinstance(cmd, str) else " ".join(str(c) for c in cmd)
+
+
+def _cmd_str_from_call(call) -> str:
+    """Extract the joined command string from a recorded mock.call, whether
+    the implementation invoked subprocess.run(cmd, ...) positionally or via
+    an `args=`/`cmd=` keyword."""
+    if call.args:
+        cmd = call.args[0]
+    else:
+        cmd = call.kwargs.get("args") or call.kwargs.get("cmd")
+    return _cmd_str(cmd or [])
+
+
+def _make_journalctl_run_mock(entries: list):
+    """subprocess.run fake: any command whose joined string contains
+    'journalctl' returns `entries` serialized as newline-delimited JSON
+    (mirrors `journalctl -o json`'s real one-JSON-object-per-line stdout
+    shape, rc=0). Any OTHER command shape returns a non-zero, empty result —
+    defensive; authtap.py's dpkg axis is pure file I/O and makes NO
+    subprocess call at all, so only a journalctl-shaped command is ever
+    expected to reach this fake.
+    """
+    stdout = (
+        "\n".join(json.dumps(e) for e in entries) + ("\n" if entries else "")
+    ).encode("utf-8")
+
+    def _run(cmd, *args, **kwargs):
+        cmd_str = _cmd_str(cmd)
+        if "journalctl" in cmd_str:
+            return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr=b"")
+        return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"not mocked")
+
+    return _run
+
+
+def _make_empty_journalctl_run_mock():
+    """subprocess.run fake returning an EMPTY, rc=0 journalctl result for any
+    journalctl-shaped command — used by tests that exercise ONLY the dpkg
+    axis and need the sudo/journald axis to stay inert (contribute 0 rows)
+    without ever touching the real journalctl binary.
+    """
+    return _make_journalctl_run_mock([])
 
 
 # ---------------------------------------------------------------------------
@@ -176,91 +291,281 @@ def test_parse_dpkg_upgrade_line_yields_dpkg_install_event():
 
 
 # ---------------------------------------------------------------------------
-# DOD-8 — sudo COMMAND= line -> subject is the executable PATH ONLY
+# Spec #311 — DOD-4: _COMM/_EXE authenticity, defense-in-depth
 # ---------------------------------------------------------------------------
 
-def test_parse_sudo_command_line_yields_sudo_command_event_path_only():
-    """A sudo COMMAND= auth.log line yields subject == the executable path
-    ONLY — arguments after the executable are dropped entirely.
+def test_wrong_exe_or_wrong_comm_rejected(tmp_bastion_db, tmp_path):
+    """A journal entry whose _COMM=='sudo' but _EXE points somewhere OTHER
+    than the live-resolved real sudo binary (a planted logger binary, or a
+    fake 'sudo' planted elsewhere on PATH) must NOT confer sudo_command
+    trust — _EXE must exactly equal the resolved real sudo path, never
+    merely _COMM=='sudo' alone. Also covers the defense-in-depth case of a
+    WRONG _COMM with the right _EXE (the journalctl `_COMM=sudo` server-side
+    filter should already exclude this, but the parser must not rely on the
+    query filter alone).
 
-    DoD trace: DOD-8.
+    DoD trace: DOD-4.
     """
     authtap = _import_authtap()
-    event = authtap._parse_sudo_line(_SUDO_COMMAND_LINE)
 
-    assert event is not None, (
-        f"_parse_sudo_line returned None for a sudo COMMAND= line: "
-        f"{_SUDO_COMMAND_LINE!r}"
-    )
-    assert event.get("kind") == "sudo_command", (
-        f"kind={event.get('kind')!r}, expected 'sudo_command'."
-    )
-    assert event.get("subject") == "/usr/sbin/ufw", (
-        f"subject={event.get('subject')!r}, expected EXACTLY '/usr/sbin/ufw' "
-        "— the 'status verbose' arguments must be dropped."
-    )
-    subject = event.get("subject", "")
-    assert "status" not in subject and "verbose" not in subject, (
-        f"subject={subject!r} must not contain any part of the command "
-        "arguments (HARD SECURITY adjacency to DOD-9)."
-    )
+    dpkg_log = tmp_path / "dpkg.log"
+    _write_lines(dpkg_log, [])
 
-
-def test_parse_sudo_line_denied_attempt_is_not_an_authorization_event():
-    """A REFUSED sudo COMMAND= line (no/bad password, not in sudoers) must NOT
-    be admitted as an authorization event — a denied escalation is the opposite
-    of a trust signal (Spec #305 post-audit fix).
-    """
-    authtap = _import_authtap()
-    denied = [
-        "2026-07-04T10:00:00-05:00 host sudo:  user : a password is required ; "
-        "TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/smartctl -a /dev/nvme0",
-        "2026-07-04T10:00:01-05:00 host sudo:  user : 3 incorrect password attempts ; "
-        "TTY=pts/0 ; USER=root ; COMMAND=/usr/sbin/ss -tlnp",
-        "2026-07-04T10:00:02-05:00 host sudo:  baduser : user NOT in the sudoers file ; "
-        "TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/id",
+    entries = [
+        # right _COMM, WRONG _EXE (a planted logger binary, not real sudo)
+        _journal_entry(
+            comm="sudo", exe="/usr/bin/logger", cursor="s=abc;i=1",
+            message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/whoami",
+        ),
+        # right _COMM, WRONG _EXE (a planted fake sudo binary elsewhere on PATH)
+        _journal_entry(
+            comm="sudo", exe="/tmp/sudo", cursor="s=abc;i=2",
+            message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/id",
+        ),
+        # WRONG _COMM, right _EXE (defense-in-depth)
+        _journal_entry(
+            comm="not-sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=3",
+            message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/pwd",
+        ),
     ]
-    for line in denied:
-        assert authtap._parse_sudo_line(line) is None, (
-            f"a refused sudo line was admitted as an authorization event: {line!r}"
-        )
-    # Sanity: a SUCCESSFUL invocation still parses to its exe path.
-    ok = authtap._parse_sudo_line(
-        "2026-07-04T10:00:03-05:00 host sudo:  user : TTY=pts/0 ; USER=root ; "
-        "COMMAND=/usr/bin/apt-get install foo"
+
+    fake_run = _make_journalctl_run_mock(entries)
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
+        n = authtap.collect_authorization_events(tmp_bastion_db)
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    rows = conn.execute(
+        "SELECT kind, subject FROM trust_events WHERE kind='sudo_command'"
+    ).fetchall()
+    conn.close()
+
+    assert rows == [], (
+        f"expected NO sudo_command trust_events rows from wrong-_EXE/wrong-"
+        f"_COMM journal entries; got {rows!r} (n={n})."
     )
-    assert ok is not None and ok.get("subject") == "/usr/bin/apt-get", (
-        f"a successful sudo line must still parse to its exe path, got {ok!r}"
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 — DOD-5 (HARD CONSTRAINT): the actual forged `logger -t sudo`
+# HIGH finding, structurally excluded by the _COMM=sudo filter alone.
+# ---------------------------------------------------------------------------
+
+def test_forged_logger_sudo_line_does_not_confer_trust(tmp_bastion_db, tmp_path):
+    """The actual HIGH-severity forgery this spec closes: an unprivileged
+    `logger -t sudo "... COMMAND=/tmp/evil_backdoor"` call is visible to
+    `journalctl SYSLOG_IDENTIFIER=sudo` but carries NO _COMM/_EXE fields at
+    all (those are kernel/journald-derived from the real logging process's
+    /proc state, not attacker-controlled message content — live-grounded in
+    spec #311 §4). Filtering the sudo axis on `_COMM=sudo` structurally
+    excludes this forgery before `_EXE` is even checked.
+
+    DoD trace: DOD-5 (HARD CONSTRAINT). Differential half of the mandatory
+    pair with test_real_sudo_success (DOD-6) — a `_parse_sudo_journal_entry`
+    that unconditionally returns None (admits nothing, ever) would vacuously
+    satisfy THIS test alone while being useless; DOD-6 is the counterweight.
+    """
+    authtap = _import_authtap()
+
+    dpkg_log = tmp_path / "dpkg.log"
+    _write_lines(dpkg_log, [])
+
+    forged_entry = {
+        # NO _COMM, NO _EXE -- exactly the live-grounded forged-logger shape.
+        "SYSLOG_IDENTIFIER": "sudo",
+        "MESSAGE": (
+            " testuser : TTY=pts/0 ; USER=root ; "
+            "COMMAND=/tmp/evil_backdoor --flag"
+        ),
+        "__CURSOR": "s=abc;i=1",
+        "__REALTIME_TIMESTAMP": "1751600000000000",
+        "_UID": "1000",
+    }
+
+    fake_run = _make_journalctl_run_mock([forged_entry])
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
+        n = authtap.collect_authorization_events(tmp_bastion_db)
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    evil_rows = conn.execute(
+        "SELECT kind, subject FROM trust_events WHERE subject LIKE '%evil_backdoor%'"
+    ).fetchall()
+    all_sudo_rows = conn.execute(
+        "SELECT kind, subject FROM trust_events WHERE kind='sudo_command'"
+    ).fetchall()
+    conn.close()
+
+    assert evil_rows == [], (
+        f"a forged journalctl entry with NO _COMM/_EXE fields (the actual "
+        f"HIGH-severity `logger -t sudo` forgery) was admitted as a "
+        f"sudo_command trust_event for /tmp/evil_backdoor: {evil_rows!r} "
+        f"(n={n})."
+    )
+    assert all_sudo_rows == [], (
+        f"expected ZERO sudo_command trust_events rows from a single forged "
+        f"entry with no admissible content; got {all_sudo_rows!r}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 — DOD-6: MANDATORY positive control (differential counterweight
+# to DOD-5/DOD-4/DOD-7).
+# ---------------------------------------------------------------------------
+
+def test_real_sudo_success(tmp_bastion_db, tmp_path):
+    """The MANDATORY positive-control counterweight to DOD-4/DOD-5/DOD-7: a
+    well-formed, SUCCESSFUL, authentic (_COMM='sudo', _EXE==the resolved
+    real sudo binary) journal entry with NO reason clause DOES yield a
+    SPECIFIC sudo_command trust_event whose subject is the executable path
+    ONLY (arguments dropped) — proving the new source still admits genuine
+    sudo trust, not merely rejecting everything. A reject-everything
+    implementation would vacuously pass DOD-4/DOD-5/DOD-7 while failing
+    THIS test (per the spec's binding DoD-semantics note).
+
+    DoD trace: DOD-6 (differential positive control).
+    """
+    authtap = _import_authtap()
+
+    dpkg_log = tmp_path / "dpkg.log"
+    _write_lines(dpkg_log, [])
+
+    real_entry = _journal_entry(
+        comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=1",
+        message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/sbin/ufw status verbose",
+    )
+
+    fake_run = _make_journalctl_run_mock([real_entry])
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
+        n = authtap.collect_authorization_events(tmp_bastion_db)
+
+    assert n >= 1, f"expected >=1 trust_events row written for a real sudo success, got {n}."
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    rows = conn.execute(
+        "SELECT kind, subject, authorized_at FROM trust_events WHERE kind='sudo_command'"
+    ).fetchall()
+    conn.close()
+
+    assert len(rows) == 1, (
+        f"expected exactly 1 sudo_command trust_events row for one "
+        f"authentic, successful journal entry; got {rows!r}"
+    )
+    kind, subject, authorized_at = rows[0]
+    assert subject == "/usr/sbin/ufw", (
+        f"a well-formed, authentic, SUCCESSFUL sudo journal entry "
+        f"(_COMM='sudo', _EXE={_REAL_SUDO_PATH!r}, no reason clause, "
+        f"COMMAND=/usr/sbin/ufw status verbose) resolved subject={subject!r}; "
+        "expected EXACTLY '/usr/sbin/ufw' — a SPECIFIC, non-null, "
+        "exe-path-only subject, not merely 'is not None' (spec #311 "
+        "DoD-semantics note), and the 'status verbose' arguments must be "
+        "dropped."
+    )
+    assert authorized_at, "authorized_at must be a non-empty timestamp."
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 — DOD-7 (HARD CONSTRAINT): allowlist-of-success, not a denial
+# blocklist — closes the MEDIUM finding by construction.
+# ---------------------------------------------------------------------------
+
+def test_denied_reason_is_not_an_authorization_event(tmp_bastion_db, tmp_path):
+    """A valid _COMM/_EXE=sudo entry whose MESSAGE carries a REASON clause
+    between '<user> :' and the field keys — even wording the OLD
+    terminal-string blocklist never enumerated ('user NOT in sudoers' /
+    'user NOT authorized on host' are auth.log's SYSLOG wording, not sudo's
+    TERMINAL wording 'not in the sudoers') — must be rejected. Allowlist-of-
+    success: ANY non-empty reason segment means denied, closing the MEDIUM
+    finding by construction (no wordlist left to be incomplete).
+
+    DoD trace: DOD-7 (HARD CONSTRAINT).
+    """
+    authtap = _import_authtap()
+
+    dpkg_log = tmp_path / "dpkg.log"
+    _write_lines(dpkg_log, [])
+
+    denied_entries = [
+        _journal_entry(
+            comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=1",
+            message=" testuser : user NOT in sudoers ; TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/id",
+        ),
+        _journal_entry(
+            comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=2",
+            message=" testuser : user NOT authorized on host ; TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/whoami",
+        ),
+        _journal_entry(
+            comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=3",
+            message=(
+                " testuser : a never-yet-seen denial wording nobody enumerated ; "
+                "TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/pwd"
+            ),
+        ),
+    ]
+
+    fake_run = _make_journalctl_run_mock(denied_entries)
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
+        n = authtap.collect_authorization_events(tmp_bastion_db)
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    rows = conn.execute(
+        "SELECT kind, subject FROM trust_events WHERE kind='sudo_command'"
+    ).fetchall()
+    conn.close()
+
+    assert rows == [], (
+        f"a DENIED sudo attempt (reason clause present, including a "
+        f"never-yet-seen wording no blocklist enumerated) was admitted as a "
+        f"sudo_command authorization event: {rows!r} (n={n}). "
+        "Allowlist-of-success means ANY reason clause = denied, not just "
+        "known wordings."
     )
 
 
 # ---------------------------------------------------------------------------
 # DOD-9 — HARD SECURITY: sudo command ARGUMENTS never stored, anywhere
+# (carried over from Spec #305, now proven against the journald source)
 # ---------------------------------------------------------------------------
 
 def test_collect_authorization_events_never_stores_sudo_command_arguments(
     tmp_bastion_db, tmp_path
 ):
-    """A synthetic sudo COMMAND= line carrying a fake secret token in its
-    ARGUMENTS must never have that token land in ANY column of ANY
-    trust_events row, after running the real collector end-to-end.
+    """A synthetic sudo journal entry carrying a fake secret token in its
+    COMMAND ARGUMENTS must never have that token land in ANY column of ANY
+    trust_events row, after running the real collector end-to-end against
+    the new journald source (Spec #311 — same HARD SECURITY guarantee as
+    Spec #305, now proven for the journalctl-sourced axis).
 
     DoD trace: DOD-9 (HARD SECURITY REQUIREMENT).
     """
     authtap = _import_authtap()
 
-    auth_log = tmp_path / "auth.log"
     dpkg_log = tmp_path / "dpkg.log"
-    secret_line = (
-        "2026-07-04T11:00:00.000000-05:00 testhost sudo:  testuser : "
-        "TTY=pts/0 ; USER=root ; "
-        "COMMAND=/usr/bin/somecmd -pFAKESECRETTOKEN_ZZZ123"
-    )
-    _write_lines(auth_log, [secret_line])
     _write_lines(dpkg_log, [])
 
-    with mock.patch.object(authtap, "_AUTH_LOG", auth_log), \
-         mock.patch.object(authtap, "_DPKG_LOG", dpkg_log):
+    secret_entry = _journal_entry(
+        comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=1",
+        message=(
+            " testuser : TTY=pts/0 ; USER=root ; "
+            "COMMAND=/usr/bin/somecmd -pFAKESECRETTOKEN_ZZZ123"
+        ),
+    )
+
+    fake_run = _make_journalctl_run_mock([secret_entry])
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
         n = authtap.collect_authorization_events(tmp_bastion_db)
 
     assert isinstance(n, int), f"Expected int, got {type(n)}: {n!r}"
@@ -277,30 +582,35 @@ def test_collect_authorization_events_never_stores_sudo_command_arguments(
                 f"Found the fake secret token in trust_events column "
                 f"{col_name!r}, row {row!r}. Sudo command ARGUMENTS must "
                 "NEVER be stored, in any column, anywhere (DOD-9, hard "
-                "security requirement)."
+                "security requirement) — including the new journald-"
+                "sourced axis."
             )
 
 
 # ---------------------------------------------------------------------------
-# DOD-10 — collect_authorization_events writes trust_events rows
+# collect_authorization_events composes dpkg (file) + sudo (journald) axes
 # ---------------------------------------------------------------------------
 
 def test_collect_authorization_events_writes_trust_events_rows(tmp_bastion_db, tmp_path):
     """collect_authorization_events writes trust_events rows with the right
-    kind/subject for a couple of synthetic events (one dpkg install, one
-    sudo command).
-
-    DoD trace: DOD-10.
+    kind/subject for a synthetic dpkg install (file axis, unchanged) AND a
+    synthetic, AUTHENTIC sudo success (journald axis, Spec #311).
     """
     authtap = _import_authtap()
 
     dpkg_log = tmp_path / "dpkg.log"
-    auth_log = tmp_path / "auth.log"
     _write_lines(dpkg_log, [_DPKG_INSTALL_LINE])
-    _write_lines(auth_log, [_SUDO_COMMAND_LINE])
 
+    sudo_entry = _journal_entry(
+        comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=1",
+        message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/sbin/ufw status verbose",
+    )
+
+    fake_run = _make_journalctl_run_mock([sudo_entry])
     with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
-         mock.patch.object(authtap, "_AUTH_LOG", auth_log):
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
         n = authtap.collect_authorization_events(tmp_bastion_db)
 
     assert n >= 2, f"collect_authorization_events returned {n}, expected >= 2."
@@ -317,60 +627,64 @@ def test_collect_authorization_events_writes_trust_events_rows(tmp_bastion_db, t
     )
 
 
-# ---------------------------------------------------------------------------
-# DOD-11 — watermark prevents re-ingest on unchanged logs
-# ---------------------------------------------------------------------------
-
 def test_collect_authorization_events_watermark_prevents_reingest(tmp_bastion_db, tmp_path):
-    """A second run on unchanged log files adds 0 new rows / returns 0.
-
-    DoD trace: DOD-11.
+    """A second run against UNCHANGED dpkg.log content AND the same
+    journald content adds 0 new rows / returns 0 — the dpkg byte-offset
+    watermark and the journald cursor/UNIQUE-constraint dedup compose
+    correctly (Spec #311 does not regress the pre-existing dpkg-axis
+    guarantee).
     """
     authtap = _import_authtap()
 
     dpkg_log = tmp_path / "dpkg.log"
-    auth_log = tmp_path / "auth.log"
     _write_lines(dpkg_log, [_DPKG_INSTALL_LINE, _DPKG_UPGRADE_LINE])
-    _write_lines(auth_log, [_SUDO_COMMAND_LINE])
+
+    sudo_entry = _journal_entry(
+        comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=1",
+        message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/sbin/ufw status verbose",
+    )
+    fake_run = _make_journalctl_run_mock([sudo_entry])
 
     with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
-         mock.patch.object(authtap, "_AUTH_LOG", auth_log):
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
         n_first = authtap.collect_authorization_events(tmp_bastion_db)
         n_second = authtap.collect_authorization_events(tmp_bastion_db)
 
     assert n_first >= 3, f"First run wrote {n_first} events, expected >= 3."
     assert n_second == 0, (
-        f"Second run on UNCHANGED log files wrote {n_second} new rows; "
-        "expected 0 — the watermark must prevent re-ingest."
+        f"Second run on UNCHANGED dpkg.log + journald content wrote "
+        f"{n_second} new rows; expected 0 — the watermark/dedup must "
+        "prevent re-ingest on both axes."
     )
 
-
-# ---------------------------------------------------------------------------
-# DOD-12 — rotation resets the watermark, never raises
-# ---------------------------------------------------------------------------
 
 def test_collect_authorization_events_rotation_resets_watermark(tmp_bastion_db, tmp_path):
     """If the stored watermark offset exceeds the current file's size (log
     rotation truncated/replaced the file), the collector resets to 0 and
     re-reads from the start — never raises, never silently stalls forever.
+    (dpkg-axis behavior, unchanged by Spec #311; the journald/sudo axis is
+    kept inert here via a mocked empty journalctl result, so it never
+    touches the real journalctl binary.)
 
-    DoD trace: DOD-12 (resilience).
+    DoD trace: resilience (Spec #305 lineage, dpkg axis unchanged).
     """
     authtap = _import_authtap()
 
     dpkg_log = tmp_path / "dpkg.log"
-    auth_log = tmp_path / "auth.log"
-    # A long pre-rotation dpkg.log establishes a watermark offset LARGER than
-    # the rotated (truncated) replacement file written below.
     long_lines = [
         f"2026-07-03 05:53:{i:02d} install pkg{i}:amd64 <none> 1.0.{i}"
         for i in range(20)
     ]
     _write_lines(dpkg_log, long_lines)
-    _write_lines(auth_log, [])
+
+    fake_run = _make_empty_journalctl_run_mock()
 
     with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
-         mock.patch.object(authtap, "_AUTH_LOG", auth_log):
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
         n_first = authtap.collect_authorization_events(tmp_bastion_db)
         assert n_first >= 20, f"First run wrote {n_first} events, expected >= 20."
 
@@ -407,30 +721,29 @@ def test_collect_authorization_events_rotation_resets_watermark(tmp_bastion_db, 
     )
 
 
-# ---------------------------------------------------------------------------
-# DOD-13 — bounded per-cycle ingest; remainder is picked up next cycle
-# ---------------------------------------------------------------------------
-
 def test_collect_authorization_events_bounded_per_cycle(tmp_bastion_db, tmp_path):
     """A cycle never writes more than the per-file event cap; the remainder
     is NOT skipped past — the next cycle picks it up (no events are ever
-    silently dropped).
+    silently dropped). dpkg-axis behavior, unchanged by Spec #311; the
+    journald/sudo axis is kept inert via a mocked empty journalctl result.
 
-    DoD trace: DOD-13.
+    DoD trace: resilience (Spec #305 lineage, dpkg axis unchanged).
     """
     authtap = _import_authtap()
 
     dpkg_log = tmp_path / "dpkg.log"
-    auth_log = tmp_path / "auth.log"
     many_lines = [
         f"2026-07-03 05:{i:02d}:00 install pkg{i}:amd64 <none> 1.0.{i}"
         for i in range(10)
     ]
     _write_lines(dpkg_log, many_lines)
-    _write_lines(auth_log, [])
+
+    fake_run = _make_empty_journalctl_run_mock()
 
     with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
-         mock.patch.object(authtap, "_AUTH_LOG", auth_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH), \
          mock.patch.object(authtap, "_MAX_EVENTS_PER_CYCLE", 3):
         n_first = authtap.collect_authorization_events(tmp_bastion_db)
         assert n_first == 3, (
@@ -456,38 +769,149 @@ def test_collect_authorization_events_bounded_per_cycle(tmp_bastion_db, tmp_path
     )
 
 
-# ---------------------------------------------------------------------------
-# DOD-14 — never raises when both log files are missing
-# ---------------------------------------------------------------------------
-
 def test_collect_authorization_events_never_raises_on_missing_logs(tmp_bastion_db, tmp_path):
-    """Pointing both log paths at nonexistent files (including a nonexistent
-    parent directory) never raises; returns an int.
+    """Pointing the dpkg log path at a nonexistent file (including a
+    nonexistent parent directory), AND simulating an entirely unavailable
+    journald source (subprocess.run raising — e.g. no journalctl binary —
+    and no resolvable real sudo path via shutil.which), never raises;
+    returns an int.
 
-    DoD trace: DOD-14 (resilience).
+    DoD trace: resilience (Spec #305 lineage, extended to the new journald
+    axis by Spec #311).
     """
     authtap = _import_authtap()
 
     missing_dpkg = tmp_path / "does-not-exist" / "dpkg.log"
-    missing_auth = tmp_path / "also-does-not-exist" / "auth.log"
+
+    def _raising_run(cmd, *args, **kwargs):
+        raise OSError("simulated: journalctl binary not found")
 
     with mock.patch.object(authtap, "_DPKG_LOG", missing_dpkg), \
-         mock.patch.object(authtap, "_AUTH_LOG", missing_auth):
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth-2.log", create=True), \
+         mock.patch("subprocess.run", side_effect=_raising_run), \
+         mock.patch("shutil.which", return_value=None):
         try:
             n = authtap.collect_authorization_events(tmp_bastion_db)
         except Exception as exc:  # noqa: BLE001 — this IS the property under test
             pytest.fail(
-                f"collect_authorization_events raised {exc!r} when both log "
-                "paths point at nonexistent files; it must NEVER raise."
+                f"collect_authorization_events raised {exc!r} when the dpkg "
+                "log is missing AND the journald source is entirely "
+                "unavailable (no journalctl, no resolvable real sudo path); "
+                "it must NEVER raise."
             )
 
     assert isinstance(n, int), f"Expected int, got {type(n)}: {n!r}"
-    assert n == 0, f"Expected 0 events from nonexistent log files, got {n}."
+    assert n == 0, (
+        f"Expected 0 events from a missing dpkg log + unavailable journald "
+        f"source, got {n}."
+    )
+
+
+# ---------------------------------------------------------------------------
+# Spec #311 — DOD-10: journal cursor watermark (forward-only, rotation/
+# vacuum-safe by construction — the byte-offset idiom does not fit journald).
+# ---------------------------------------------------------------------------
+
+def test_journal_cursor_watermark_forward_only(tmp_bastion_db, tmp_path):
+    """The sudo axis's cursor watermark (journalctl's own `__CURSOR` field —
+    forward-only, rotation/vacuum-safe by construction, unlike a byte
+    offset) advances after a collect, is persisted in bastion.db's settings
+    table (mirroring authtap.py's existing byte-offset watermark idiom via
+    `_get_journal_cursor`/`_set_journal_cursor` or equivalently-named
+    helpers), and is CONSULTED (not merely stored) on the next collect —
+    the second collect() call's journalctl invocation must carry the stored
+    cursor forward, and ingests ZERO new sudo_command rows when nothing new
+    exists past that cursor.
+
+    DIFFERENTIAL CHECK (per the spec's DoD-semantics discipline): the
+    cursor-propagation assertion below inspects `subprocess.run`'s recorded
+    `call_args_list` AFTER both collect() calls return — never an
+    in-mock `raise`/`assert`, which authtap.py's own broad
+    try/except-around-every-subprocess-call convention could silently
+    swallow, masking a broken implementation as a false pass.
+
+    DoD trace: DOD-10.
+    """
+    authtap = _import_authtap()
+
+    dpkg_log = tmp_path / "dpkg.log"
+    _write_lines(dpkg_log, [])
+
+    first_batch = [
+        _journal_entry(
+            comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=1",
+            message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/first-tool",
+            realtime="1751600000000000",
+        ),
+        _journal_entry(
+            comm="sudo", exe=_REAL_SUDO_PATH, cursor="s=abc;i=2",
+            message=" testuser : TTY=pts/0 ; USER=root ; COMMAND=/usr/bin/second-tool",
+            realtime="1751600000100000",
+        ),
+    ]
+    last_cursor = first_batch[-1]["__CURSOR"]
+
+    fake_run_first = _make_journalctl_run_mock(first_batch)
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run_first), \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
+        n_first = authtap.collect_authorization_events(tmp_bastion_db)
+
+    assert n_first >= 2, f"first cycle wrote {n_first} rows, expected >= 2."
+
+    stored_cursor = authtap._get_journal_cursor(tmp_bastion_db)
+    assert stored_cursor == last_cursor, (
+        f"stored journal cursor watermark {stored_cursor!r} does not match "
+        f"the last processed entry's __CURSOR {last_cursor!r} -- the "
+        "watermark must advance to the last entry actually admitted."
+    )
+
+    # Second cycle: a real `journalctl --after-cursor=<stored_cursor> ...`
+    # invocation would return NOTHING NEW past that cursor.
+    fake_run_empty = _make_empty_journalctl_run_mock()
+    with mock.patch.object(authtap, "_DPKG_LOG", dpkg_log), \
+         mock.patch.object(authtap, "_AUTH_LOG", tmp_path / "unused-auth.log", create=True), \
+         mock.patch("subprocess.run", side_effect=fake_run_empty) as mock_run_second, \
+         mock.patch("shutil.which", return_value=_REAL_SUDO_PATH):
+        n_second = authtap.collect_authorization_events(tmp_bastion_db)
+
+    assert n_second == 0, (
+        f"a second collect() cycle from the SAME stored cursor wrote "
+        f"{n_second} new rows; expected 0 -- no duplicates from an "
+        "unchanged/already-consumed journal position."
+    )
+
+    journalctl_calls_second = [
+        call for call in mock_run_second.call_args_list
+        if "journalctl" in _cmd_str_from_call(call)
+    ]
+    assert journalctl_calls_second, "second cycle made no journalctl call at all"
+    assert any(
+        stored_cursor in _cmd_str_from_call(call) for call in journalctl_calls_second
+    ), (
+        f"second collect() cycle's journalctl invocation(s) "
+        f"{[_cmd_str_from_call(c) for c in journalctl_calls_second]!r} did "
+        f"not carry the stored cursor {stored_cursor!r} forward -- the "
+        "cursor watermark must actually be consulted (e.g. via "
+        "--after-cursor=<cursor>), not merely stored and ignored."
+    )
+
+    conn = sqlite3.connect(str(tmp_bastion_db))
+    total = conn.execute(
+        "SELECT COUNT(*) FROM trust_events WHERE kind='sudo_command'"
+    ).fetchone()[0]
+    conn.close()
+    assert total == n_first, (
+        f"total sudo_command rows ({total}) != n_first ({n_first}) after the "
+        "second, cursor-scoped cycle -- no duplicates may be written."
+    )
 
 
 # ---------------------------------------------------------------------------
 # Spec #306 (trust engine Phase 3) — prune_aged_trust_events (optional,
-# bounded housekeeping; not wired to any scheduler in this spec).
+# bounded housekeeping; not wired to any scheduler in this spec). Unaffected
+# by Spec #311 (operates purely on already-stored trust_events rows).
 # ---------------------------------------------------------------------------
 
 def _naive_days_ago(days: float) -> str:
